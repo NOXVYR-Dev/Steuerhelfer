@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+data/steuerhelfer.sqlite3
+data/drive_summary.json
+data/documents/
+Output/
+build/
+dist/
+*.spec
+

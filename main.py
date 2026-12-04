@@ -11,11 +11,13 @@ import shutil
 import sqlite3
 import sys
 import threading
+import unicodedata
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from tkinterdnd2 import DND_FILES, TkinterDnD
 
 
 ROOT = Path(__file__).resolve().parent
@@ -41,7 +43,9 @@ def connect() -> sqlite3.Connection:
             id INTEGER PRIMARY KEY, filename TEXT NOT NULL, stored_path TEXT NOT NULL,
             imported_at TEXT NOT NULL, extracted_text TEXT NOT NULL DEFAULT '',
             relative_path TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'Dokument',
-            sha256 TEXT NOT NULL DEFAULT '',
+            sha256 TEXT NOT NULL DEFAULT '', file_type TEXT NOT NULL DEFAULT '',
+            classification_confidence TEXT NOT NULL DEFAULT 'Niedrig',
+            classification_reason TEXT NOT NULL DEFAULT '',
             UNIQUE(filename, stored_path)
         );
         CREATE TABLE IF NOT EXISTS deadlines (
@@ -55,10 +59,20 @@ def connect() -> sqlite3.Connection:
         ("relative_path", "TEXT NOT NULL DEFAULT ''"),
         ("category", "TEXT NOT NULL DEFAULT 'Dokument'"),
         ("sha256", "TEXT NOT NULL DEFAULT ''"),
+        ("file_type", "TEXT NOT NULL DEFAULT ''"),
+        ("classification_confidence", "TEXT NOT NULL DEFAULT 'Niedrig'"),
+        ("classification_reason", "TEXT NOT NULL DEFAULT ''"),
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_sha256 ON documents(sha256)")
+    old_docs = conn.execute("SELECT id,filename,category,extracted_text,classification_confidence FROM documents").fetchall()
+    for doc_id, filename, category, extracted, confidence in old_docs:
+        if confidence in {"Hoch", "Mittel", "Niedrig", "Manuell"} and category not in {"PDF", "CSV", "Tabelle", "Textdokument", "E-Mail", "Bild", "Archiv", "Textdatei", "Sonstiges", "Dokument"}:
+            continue
+        file_type = document_category(Path(filename))
+        new_category, new_confidence, reason = classify_document(Path(filename), extracted or "")
+        conn.execute("UPDATE documents SET file_type=?,category=?,classification_confidence=?,classification_reason=? WHERE id=?", (file_type, new_category, new_confidence, reason, doc_id))
     conn.commit()
     return conn
 
@@ -107,7 +121,7 @@ def document_category(path: Path) -> str:
         return "Textdokument"
     if ext in {".eml", ".msg"}:
         return "E-Mail"
-    if ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}:
+    if ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp"}:
         return "Bild"
     if ext in {".zip", ".7z", ".rar"}:
         return "Archiv"
@@ -116,15 +130,59 @@ def document_category(path: Path) -> str:
     return "Sonstiges"
 
 
+def _tesseract_setup() -> tuple[Path | None, Path | None]:
+    base = Path(getattr(sys, "_MEIPASS", ROOT))
+    bundled = base / "tesseract" / "tesseract.exe"
+    data = base / "tesseract" / "tessdata"
+    if bundled.is_file():
+        return bundled, data
+    installed = shutil.which("tesseract")
+    return (Path(installed), None) if installed else (None, None)
+
+
+def ocr_image(image) -> str:
+    try:
+        import pytesseract
+        executable, data_dir = _tesseract_setup()
+        if not executable:
+            return ""
+        pytesseract.pytesseract.tesseract_cmd = str(executable)
+        config = f'--tessdata-dir "{data_dir}" --psm 3' if data_dir else "--psm 3"
+        return pytesseract.image_to_string(image, lang="deu+eng", config=config)
+    except Exception:
+        return ""
+
+
 def extract_document_text(path: Path) -> str:
     ext = path.suffix.lower()
     try:
         if ext in {".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".rtf"}:
-            return path.read_text(encoding="utf-8-sig", errors="replace")[:30000]
+            try:
+                content = path.read_text(encoding="utf-8-sig")
+            except UnicodeDecodeError:
+                content = path.read_text(encoding="cp1252", errors="replace")
+            return content[:30000]
         if ext == ".pdf":
             from pypdf import PdfReader
             reader = PdfReader(str(path))
-            return "\n".join(page.extract_text() or "" for page in reader.pages[:40])[:30000]
+            text = "\n".join(page.extract_text() or "" for page in reader.pages[:40])[:30000]
+            if len(text.strip()) >= 40:
+                return text
+            import pypdfium2 as pdfium
+            pdf = pdfium.PdfDocument(str(path))
+            pieces = []
+            for index in range(min(len(pdf), 30)):
+                page = pdf[index]
+                pieces.append(ocr_image(page.render(scale=1.7).to_pil()))
+                page.close()
+                if sum(map(len, pieces)) > 30000:
+                    break
+            pdf.close()
+            return "\n".join(pieces)[:30000]
+        if ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp"}:
+            from PIL import Image, ImageOps
+            with Image.open(path) as image:
+                return ocr_image(ImageOps.exif_transpose(image).convert("RGB"))[:30000]
         if ext == ".xlsx":
             from openpyxl import load_workbook
             workbook = load_workbook(path, read_only=True, data_only=True)
@@ -137,16 +195,93 @@ def extract_document_text(path: Path) -> str:
                         pieces.append(" | ".join(values))
             workbook.close()
             return "\n".join(pieces)[:30000]
+        if ext == ".xls":
+            import xlrd
+            workbook = xlrd.open_workbook(str(path), on_demand=True)
+            pieces = []
+            for sheet in workbook.sheets()[:4]:
+                pieces.append(f"[Blatt: {sheet.name}]")
+                for row_index in range(min(sheet.nrows, 100)):
+                    values = [str(value) for value in sheet.row_values(row_index)[:20] if value not in (None, "")]
+                    if values:
+                        pieces.append(" | ".join(values))
+            workbook.release_resources()
+            return "\n".join(pieces)[:30000]
+        if ext == ".ods":
+            from odf.opendocument import load
+            from odf.table import Table, TableCell, TableRow
+            from odf.teletype import extractText
+            document = load(str(path))
+            pieces = []
+            for sheet in document.spreadsheet.getElementsByType(Table)[:4]:
+                pieces.append(f"[Blatt: {sheet.getAttribute('name')}]")
+                rows = sheet.getElementsByType(TableRow)[:100]
+                for row in rows:
+                    values = [extractText(cell) for cell in row.getElementsByType(TableCell)[:20]]
+                    values = [value for value in values if value.strip()]
+                    if values:
+                        pieces.append(" | ".join(values))
+            return "\n".join(pieces)[:30000]
         if ext == ".docx":
             from docx import Document
             document = Document(str(path))
-            return "\n".join(paragraph.text for paragraph in document.paragraphs)[:30000]
+            pieces = [paragraph.text for paragraph in document.paragraphs]
+            for table in document.tables:
+                pieces.extend(" | ".join(cell.text for cell in row.cells) for row in table.rows)
+            return "\n".join(pieces)[:30000]
+        if ext == ".eml":
+            from email import policy
+            from email.parser import BytesParser
+            with path.open("rb") as stream:
+                message = BytesParser(policy=policy.default).parse(stream)
+            body = message.get_body(preferencelist=("plain",))
+            return "\n".join(str(message.get(key, "")) for key in ("subject", "from", "to", "date")) + "\n" + (body.get_content() if body else "")
+        if ext == ".msg":
+            import extract_msg
+            message = extract_msg.Message(str(path))
+            try:
+                return "\n".join(str(value or "") for value in (message.subject, message.sender, message.date, message.body))[:30000]
+            finally:
+                message.close()
     except Exception as exc:
         return f"Datei abgelegt; Textvorschau nicht verfuegbar: {exc}"
     return ""
 
 
-class App(tk.Tk):
+def classify_document(path: Path, text: str) -> tuple[str, str, str]:
+    def plain(value: str) -> str:
+        value = unicodedata.normalize("NFKD", value.casefold())
+        return "".join(ch for ch in value if not unicodedata.combining(ch))
+
+    filename = plain(path.name)
+    content = plain(text[:30000])
+    rules = {
+        "Finanzamt / Bescheid": ("finanzamt", "steuerbescheid", "einkommensteuer", "umsatzsteuer", "gewerbesteuer", "festsetzung", "elster", "veranlagung", "verspatungszuschlag", "steuerliche identifikationsnummer"),
+        "Bank / Kontoauszug": ("kontoauszug", "iban", "wertstellung", "buchungstext", "kontostand", "saldo", "sepa", "lastschrift", "gutschrift"),
+        "Plattformabrechnung": ("etsy", "twitch", "spreadshirt", "billbee", "payout", "auszahlung", "settlement", "seller report", "transaktionsbericht", "creator payout"),
+        "Buchhaltung / BWA": ("bwa", "einnahmen uberschuss", "euer", "buchfuhrung", "buchhaltung", "journal", "jahresabschluss", "steuerberater"),
+        "Rechnung / Beleg": ("rechnung", "invoice", "rechnungsnummer", "rechnungsnr", "brutto", "netto", "gesamtbetrag", "lieferung"),
+        "Vertrag / Versicherung": ("vertrag", "versicherung", "versicherungsschein", "police", "beitragsrechnung"),
+    }
+    scores = []
+    for category, terms in rules.items():
+        found = [term for term in terms if term in filename or term in content]
+        score = sum(4 if term in filename else 1 for term in found)
+        if score:
+            scores.append((score, category, found))
+    scores.sort(reverse=True)
+    if not scores or scores[0][0] < 2:
+        return "Zu pruefen", "Niedrig", "Keine eindeutigen Schlagwoerter erkannt"
+    best = scores[0]
+    tied = len(scores) > 1 and scores[1][0] == best[0]
+    confidence = "Niedrig" if tied else "Hoch" if best[0] >= 5 else "Mittel"
+    reason = "Erkannt: " + ", ".join(best[2][:4])
+    if tied:
+        return "Zu pruefen", confidence, reason + "; mehrere Kategorien passen"
+    return best[1], confidence, reason
+
+
+class App(TkinterDnD.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Steuerhelfer - Windows-App")
@@ -160,20 +295,30 @@ class App(tk.Tk):
             shutil.copy2(seed_summary, summary_path)
         self.style = ttk.Style(self)
         try:
-            self.style.theme_use("vista")
+            self.style.theme_use("clam")
         except tk.TclError:
             pass
+        self.configure(background="#eef2f6")
+        self.style.configure("TNotebook", background="#eef2f6", borderwidth=0)
+        self.style.configure("TNotebook.Tab", padding=(15, 8), font=("Segoe UI", 10, "bold"))
+        self.style.map("TNotebook.Tab", background=[("selected", "#ffffff")], foreground=[("selected", "#163a5a")])
+        self.style.configure("Treeview", rowheight=27, font=("Segoe UI", 9), background="#ffffff", fieldbackground="#ffffff")
+        self.style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#e8edf3", foreground="#26384a", padding=(7, 7))
+        self.style.configure("TButton", padding=(10, 6), font=("Segoe UI", 9))
         self._build()
+        self.register_drag_targets(self)
         self.refresh_all()
         self.after(2500, lambda: self.check_for_updates(manual=False))
 
     def _build(self) -> None:
-        header = ttk.Frame(self, padding=(18, 14))
+        header = tk.Frame(self, background="#163a5a", padx=18, pady=12)
         header.pack(fill="x")
-        ttk.Label(header, text="Steuerhelfer", font=("Segoe UI", 20, "bold")).pack(side="left")
-        ttk.Label(header, text="Deine Unterlagen bleiben auf diesem PC.", foreground="#52606d").pack(side="right", pady=8)
-        self.update_button = ttk.Button(header, text="Auf Updates pruefen", command=lambda: self.check_for_updates(manual=True))
-        self.update_button.pack(side="right", padx=12)
+        brand = tk.Frame(header, background="#163a5a")
+        brand.pack(side="left")
+        tk.Label(brand, text="Steuerhelfer", font=("Segoe UI", 20, "bold"), bg="#163a5a", fg="#ffffff").pack(anchor="w")
+        tk.Label(brand, text="Unterlagen sortiert. Fristen im Blick. Lokal auf deinem PC.", font=("Segoe UI", 9), bg="#163a5a", fg="#d7e5f1").pack(anchor="w", pady=(1, 0))
+        self.update_button = ttk.Button(header, text="Nach Updates suchen", command=lambda: self.check_for_updates(manual=True))
+        self.update_button.pack(side="right", padx=2)
         self.tabs = ttk.Notebook(self)
         self.tabs.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.overview = ttk.Frame(self.tabs, padding=18)
@@ -189,12 +334,71 @@ class App(tk.Tk):
         self._build_letters()
         self._build_deadlines()
 
+    def register_drag_targets(self, widget) -> None:
+        try:
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind("<<Drop>>", self.handle_drop)
+        except (AttributeError, tk.TclError):
+            pass
+        for child in widget.winfo_children():
+            self.register_drag_targets(child)
+
+    def handle_drop(self, event):
+        paths = [Path(path) for path in self.tk.splitlist(event.data)]
+        self.start_import_paths(paths, "Dateien")
+        return event.action
+
+    @staticmethod
+    def _ignored_path(path: Path) -> bool:
+        return path.name.lower() in {"desktop.ini", "thumbs.db", ".ds_store"} or path.name.startswith("~$") or path.suffix.lower() in {".tmp", ".partial"}
+
+    def collect_import_entries(self, paths: list[Path]):
+        entries = []
+        seen = set()
+        for selected in paths:
+            if not selected.exists():
+                continue
+            if selected.is_dir():
+                root = selected
+                for source in root.rglob("*"):
+                    if not source.is_file() or source.is_symlink() or self._ignored_path(source):
+                        continue
+                    key = str(source.resolve()).casefold()
+                    if key not in seen:
+                        entries.append((source, root.name, source.relative_to(root)))
+                        seen.add(key)
+            elif selected.is_file() and not self._ignored_path(selected):
+                key = str(selected.resolve()).casefold()
+                if key not in seen:
+                    entries.append((selected, selected.parent.name or "Ablage", Path(selected.name)))
+                    seen.add(key)
+        return entries
+
+    def start_import_paths(self, paths: list[Path], label: str) -> None:
+        entries = self.collect_import_entries(paths)
+        if not entries:
+            messagebox.showinfo("Import", "Keine passenden Dateien gefunden.")
+            return
+        if not messagebox.askyesno("Dateiimport", f"{len(entries)} Dateien aus {label} lokal uebernehmen und einordnen?"):
+            return
+        self.folder_button.configure(state="disabled")
+        self.drop_hint.configure(text=f"Import laeuft: 0 von {len(entries)} Dateien ...")
+        threading.Thread(target=self._import_folder_worker, args=(entries,), daemon=True).start()
+
     def _build_overview(self) -> None:
-        ttk.Label(self.overview, text="Drive-Auswertung aus dem Gewerbeordner", font=("Segoe UI", 15, "bold")).pack(anchor="w")
-        ttk.Label(self.overview, text="Gesichtete Drive-Zahlen. Vor Erklaerungen mit Originalunterlagen abgleichen.", wraplength=900).pack(anchor="w", pady=(6, 14))
-        ttk.Button(self.overview, text="Drive-Auswertung laden", command=self.import_drive_summary).pack(anchor="w", pady=(0, 10))
+        ttk.Label(self.overview, text="Gewerbe im Blick", font=("Segoe UI", 20, "bold")).pack(anchor="w")
+        ttk.Label(self.overview, text="Belege, Buchungen und Fristen an einem Ort. Alles bleibt lokal auf diesem PC.", wraplength=900, foreground="#52606d").pack(anchor="w", pady=(4, 12))
+        self.dashboard_cards = ttk.Frame(self.overview)
+        self.dashboard_cards.pack(fill="x", pady=(0, 8))
+        quick = ttk.Frame(self.overview)
+        quick.pack(fill="x", pady=(0, 10))
+        ttk.Button(quick, text="Zu pruefende Belege ansehen", command=lambda: self.tabs.select(self.letters)).pack(side="left")
+        ttk.Button(quick, text="Fristen ansehen", command=lambda: self.tabs.select(self.dates)).pack(side="left", padx=8)
+        ttk.Button(quick, text="Drive-Auswertung laden", command=self.import_drive_summary).pack(side="right")
+        ttk.Label(self.overview, text="Drive-Auswertung", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(4, 6))
+        ttk.Label(self.overview, text="Gesichtete Zahlen aus dem Gewerbeordner; bitte mit Originalunterlagen abgleichen.", wraplength=900, foreground="#52606d").pack(anchor="w", pady=(0, 8))
         self.summary_cards = ttk.Frame(self.overview)
-        self.summary_cards.pack(fill="x", pady=(0, 14))
+        self.summary_cards.pack(fill="x", pady=(0, 10))
         self.review_box = tk.Text(self.overview, height=13, wrap="word", font=("Segoe UI", 10), relief="solid", borderwidth=1)
         self.review_box.pack(fill="both", expand=True)
         self.review_box.configure(state="disabled")
@@ -205,6 +409,7 @@ class App(tk.Tk):
         bar.pack(fill="x", pady=(0, 10))
         ttk.Button(bar, text="CSV importieren", command=self.import_csv).pack(side="left")
         ttk.Button(bar, text="Aktualisieren", command=self.refresh_transactions).pack(side="left", padx=8)
+        ttk.Button(bar, text="Buchungen exportieren", command=self.export_transactions).pack(side="left")
         ttk.Label(bar, text="CSV-Datei: Kontoauszug oder Plattformexport").pack(side="right")
         cols = ("date", "description", "amount", "source")
         self.tx_tree = ttk.Treeview(self.bookings, columns=cols, show="headings")
@@ -216,11 +421,19 @@ class App(tk.Tk):
         self.tx_status.pack(anchor="w", pady=(8, 0))
 
     def _build_letters(self) -> None:
+        self.drop_hint = ttk.Label(
+            self.letters,
+            text="Dateien hierher ziehen und ablegen: PDF, CSV, Bilder, Tabellen, Schreiben und mehr",
+            anchor="center",
+            padding=10,
+            relief="ridge",
+        )
+        self.drop_hint.pack(fill="x", pady=(0, 10))
         bar = ttk.Frame(self.letters)
         bar.pack(fill="x", pady=(0, 10))
         self.folder_button = ttk.Button(bar, text="Gewerbe-Ordner importieren", command=self.import_folder)
         self.folder_button.pack(side="left")
-        ttk.Button(bar, text="Einzelnes Schreiben", command=self.import_document).pack(side="left", padx=8)
+        ttk.Button(bar, text="Datei hinzufuegen", command=self.import_document).pack(side="left", padx=8)
         ttk.Label(bar, text="Alles wird lokal kopiert; Originale bleiben unveraendert.").pack(side="right")
 
         filters = ttk.Frame(self.letters)
@@ -238,14 +451,15 @@ class App(tk.Tk):
 
         tree_frame = ttk.Frame(self.letters)
         tree_frame.pack(fill="both", expand=True)
-        columns = ("category", "name", "location", "imported", "status")
+        columns = ("category", "name", "file_type", "location", "imported", "confidence")
         self.doc_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=12)
-        for key, title, width in (("category", "Typ", 110), ("name", "Datei", 260), ("location", "Unterordner", 290), ("imported", "Importiert", 100), ("status", "Inhalt", 120)):
+        for key, title, width in (("category", "Kategorie", 180), ("name", "Datei", 250), ("file_type", "Format", 75), ("location", "Ordner", 240), ("imported", "Importiert", 100), ("confidence", "Sicherheit", 100)):
             self.doc_tree.heading(key, text=title)
             self.doc_tree.column(key, width=width, anchor="w")
         yscroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.doc_tree.yview)
         xscroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.doc_tree.xview)
         self.doc_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.doc_tree.tag_configure("review", background="#fff0d6")
         self.doc_tree.grid(row=0, column=0, sticky="nsew")
         yscroll.grid(row=0, column=1, sticky="ns")
         xscroll.grid(row=1, column=0, sticky="ew")
@@ -255,7 +469,13 @@ class App(tk.Tk):
         self.doc_status.pack(anchor="w", pady=(5, 5))
         preview_bar = ttk.Frame(self.letters)
         preview_bar.pack(fill="x", pady=(3, 5))
-        ttk.Label(preview_bar, text="Textvorschau und gefundene Datumsangaben (bitte pruefen):").pack(side="left")
+        ttk.Label(preview_bar, text="Kategorie:").pack(side="left")
+        self.doc_reclassify_var = tk.StringVar(value="Zu pruefen")
+        self.doc_reclassify = ttk.Combobox(preview_bar, textvariable=self.doc_reclassify_var, state="readonly", width=28)
+        self.doc_reclassify.configure(values=("Zu pruefen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung", "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges"))
+        self.doc_reclassify.pack(side="left", padx=6)
+        ttk.Button(preview_bar, text="Kategorie speichern", command=self.save_document_category).pack(side="left", padx=(0, 10))
+        ttk.Label(preview_bar, text="Vorschau / Datumsangaben bitte pruefen:").pack(side="left")
         ttk.Button(preview_bar, text="Originaldatei oeffnen", command=self.open_document).pack(side="right")
         self.doc_text = tk.Text(self.letters, height=8, wrap="word", font=("Segoe UI", 10), relief="solid", borderwidth=1)
         self.doc_text.pack(fill="both", expand=True)
@@ -279,6 +499,31 @@ class App(tk.Tk):
         self.refresh_transactions()
         self.refresh_documents()
         self.refresh_deadlines()
+        self.refresh_dashboard()
+
+    def refresh_dashboard(self) -> None:
+        if not hasattr(self, "dashboard_cards"):
+            return
+        for child in self.dashboard_cards.winfo_children():
+            child.destroy()
+        document_count = self.conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        review_count = self.conn.execute("SELECT COUNT(*) FROM documents WHERE classification_confidence IN ('Niedrig','Mittel') OR category='Zu pruefen'").fetchone()[0]
+        open_deadlines = self.conn.execute("SELECT COUNT(*) FROM deadlines WHERE status='Offen'").fetchone()[0]
+        overdue = self.conn.execute("SELECT COUNT(*) FROM deadlines WHERE status='Offen' AND due_date<?", (date.today().isoformat(),)).fetchone()[0]
+        income, expense = self.conn.execute("SELECT COALESCE(SUM(CASE WHEN amount_cents>0 THEN amount_cents ELSE 0 END),0), COALESCE(SUM(CASE WHEN amount_cents<0 THEN -amount_cents ELSE 0 END),0) FROM transactions").fetchone()
+        items = (
+            ("Belege", str(document_count), "lokal archiviert", "#eaf2ff"),
+            ("Noch pruefen", str(review_count), "Kategorie unsicher", "#fff0d6" if review_count else "#e9f7ef"),
+            ("Offene Fristen", str(open_deadlines), f"{overdue} ueberfaellig" if overdue else "keine ueberfaellig", "#fde8e7" if overdue else "#e9f7ef"),
+            ("CSV-Buchungen", str(self.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]), f"Einnahmen {display_money(income)} | Ausgaben {display_money(expense)}", "#e9f7ef"),
+        )
+        for index, (title, value, detail, color) in enumerate(items):
+            card = tk.Frame(self.dashboard_cards, bg=color, padx=14, pady=10, highlightthickness=1, highlightbackground="#d8dee8")
+            card.grid(row=0, column=index, sticky="nsew", padx=(0 if index == 0 else 6, 0 if index == len(items) - 1 else 6))
+            tk.Label(card, text=title, bg=color, fg="#344054", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+            tk.Label(card, text=value, bg=color, fg="#172b4d", font=("Segoe UI", 20, "bold")).pack(anchor="w", pady=(2, 0))
+            tk.Label(card, text=detail, bg=color, fg="#52606d", font=("Segoe UI", 8), wraplength=215, justify="left").pack(anchor="w", pady=(2, 0))
+            self.dashboard_cards.columnconfigure(index, weight=1, uniform="dashboard")
 
     def import_drive_summary(self) -> None:
         source = filedialog.askopenfilename(title="Drive-Zusammenfassung auswaehlen", filetypes=(("JSON-Dateien", "*.json"),))
@@ -348,7 +593,7 @@ class App(tk.Tk):
         return display_money(cents)
 
     def check_for_updates(self, manual: bool = True) -> None:
-        self.update_button.configure(state="disabled", text="Suche nach Updates...")
+        self.update_button.configure(state="disabled", text="Suche Updates...")
         def worker() -> None:
             try:
                 result = get_update()
@@ -359,7 +604,7 @@ class App(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _finish_update_check(self, update: dict | None, error: str | None, manual: bool) -> None:
-        self.update_button.configure(state="normal", text="Auf Updates pruefen")
+        self.update_button.configure(state="normal", text="Nach Updates suchen")
         if error:
             if manual:
                 messagebox.showerror("Update-Pruefung", f"Die Updates konnten nicht abgerufen werden.\n\n{error}")
@@ -379,7 +624,7 @@ class App(tk.Tk):
         threading.Thread(target=install_worker, daemon=True).start()
 
     def _show_update_error(self, error: str) -> None:
-        self.update_button.configure(state="normal", text="Auf Updates pruefen")
+        self.update_button.configure(state="normal", text="Nach Updates suchen")
         messagebox.showerror("Update fehlgeschlagen", error)
 
     def import_csv(self) -> None:
@@ -388,7 +633,10 @@ class App(tk.Tk):
             return
         try:
             raw = Path(file).read_bytes()
-            text = raw.decode("utf-8-sig")
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("cp1252", errors="replace")
             try:
                 dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t,")
             except csv.Error:
@@ -450,30 +698,30 @@ class App(tk.Tk):
             self.tx_tree.insert("", "end", values=(row[0], row[1], display_money(row[2]), row[3]))
         total = sum(row[2] for row in self.conn.execute("SELECT amount_cents FROM transactions"))
         self.tx_status.configure(text=f"{len(rows)} Buchungen | Saldo der importierten Buchungen: {display_money(total)}")
+        self.refresh_dashboard()
+
+    def export_transactions(self) -> None:
+        target = filedialog.asksaveasfilename(title="Buchungen exportieren", defaultextension=".csv", filetypes=(("CSV-Datei", "*.csv"),))
+        if not target:
+            return
+        try:
+            rows = self.conn.execute("SELECT tx_date,description,amount_cents,source FROM transactions ORDER BY tx_date,id").fetchall()
+            with open(target, "w", newline="", encoding="utf-8-sig") as stream:
+                writer = csv.writer(stream, delimiter=";")
+                writer.writerow(("Datum", "Buchungstext", "Betrag EUR", "Importdatei"))
+                for tx_date, description, cents, source in rows:
+                    writer.writerow((tx_date, description, f"{Decimal(cents) / Decimal(100):.2f}".replace(".", ","), source))
+            messagebox.showinfo("Export abgeschlossen", f"{len(rows)} Buchungen wurden als CSV exportiert.")
+        except OSError as exc:
+            messagebox.showerror("Export fehlgeschlagen", str(exc))
 
     def import_folder(self) -> None:
         selected = filedialog.askdirectory(title="Gewerbe-Ordner auswaehlen")
         if not selected:
             return
-        root = Path(selected)
-        ignored_names = {"desktop.ini", "thumbs.db", ".ds_store"}
-        files = sorted(
-            path for path in root.rglob("*")
-            if path.is_file() and not path.is_symlink()
-            and path.name.lower() not in ignored_names
-            and not path.name.startswith("~$")
-            and path.suffix.lower() not in {".tmp", ".partial"}
-        )
-        if not files:
-            messagebox.showinfo("Ordnerimport", "Im ausgewaehlten Ordner wurden keine Dateien gefunden.")
-            return
-        if not messagebox.askyesno("Ordner importieren", f"{len(files)} Dateien aus '{root.name}' lokal kopieren und einsortieren?"):
-            return
-        self.folder_button.configure(state="disabled")
-        self.doc_status.configure(text=f"Import startet: 0 von {len(files)} Dateien ...")
-        threading.Thread(target=self._import_folder_worker, args=(root, files), daemon=True).start()
+        self.start_import_paths([Path(selected)], Path(selected).name)
 
-    def _import_folder_worker(self, root: Path, files: list[Path]) -> None:
+    def _import_folder_worker(self, entries) -> None:
         conn = connect()
         imported = duplicates = errors = 0
         try:
@@ -487,31 +735,33 @@ class App(tk.Tk):
                         pass
             conn.commit()
             batch = []
-            for index, source in enumerate(files, start=1):
+            total = len(entries)
+            for index, (source, group, relative) in enumerate(entries, start=1):
                 try:
                     digest = sha256_file(source)
                     if conn.execute("SELECT 1 FROM documents WHERE sha256=? LIMIT 1", (digest,)).fetchone():
                         duplicates += 1
                         continue
-                    relative = source.relative_to(root)
-                    destination = DOCS / "Gewerbe-Ordner" / root.name / relative
+                    destination = DOCS / "Import" / group / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     if destination.exists():
                         destination = destination.with_name(f"{destination.stem}_{digest[:8]}{destination.suffix}")
                     shutil.copy2(source, destination)
                     extracted = extract_document_text(destination)
-                    batch.append((source.name, str(destination), datetime.now().isoformat(timespec="seconds"), extracted, relative.as_posix(), document_category(source), digest))
+                    category, confidence, reason = classify_document(source, extracted)
+                    relative_name = f"{group}/{relative.as_posix()}"
+                    batch.append((source.name, str(destination), datetime.now().isoformat(timespec="seconds"), extracted, relative_name, category, digest, document_category(source), confidence, reason))
                     imported += 1
                     if len(batch) >= 20:
-                        conn.executemany("INSERT OR IGNORE INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256) VALUES(?,?,?,?,?,?,?)", batch)
+                        conn.executemany("INSERT OR IGNORE INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256,file_type,classification_confidence,classification_reason) VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
                         conn.commit()
                         batch.clear()
                 except Exception:
                     errors += 1
-                if index % 20 == 0 or index == len(files):
-                    self.after(0, lambda done=index: self.doc_status.configure(text=f"Ordnerimport: {done} von {len(files)} Dateien geprueft ..."))
+                if index % 10 == 0 or index == total:
+                    self.after(0, lambda done=index: self.drop_hint.configure(text=f"Import laeuft: {done} von {total} Dateien verarbeitet ..."))
             if batch:
-                conn.executemany("INSERT OR IGNORE INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256) VALUES(?,?,?,?,?,?,?)", batch)
+                conn.executemany("INSERT OR IGNORE INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256,file_type,classification_confidence,classification_reason) VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
                 conn.commit()
         finally:
             conn.close()
@@ -520,6 +770,7 @@ class App(tk.Tk):
     def _finish_folder_import(self, imported: int, duplicates: int, errors: int) -> None:
         self.folder_button.configure(state="normal")
         self.refresh_documents()
+        self.drop_hint.configure(text="Dateien hierher ziehen und ablegen: PDF, CSV, Bilder, Tabellen, Schreiben und mehr")
         self.doc_status.configure(text=f"{imported} neu importiert | {duplicates} Dubletten uebersprungen | {errors} Fehler")
         messagebox.showinfo("Ordnerimport abgeschlossen", f"Neu importiert: {imported}\nBereits vorhanden: {duplicates}\nFehler: {errors}\n\nDie Dateien liegen lokal im Benutzerprofil.")
 
@@ -538,8 +789,10 @@ class App(tk.Tk):
             if dest.exists():
                 dest = DOCS / f"{source.stem}_{digest[:8]}{source.suffix}"
             shutil.copy2(source, dest)
+            extracted = extract_document_text(dest)
+            category, confidence, reason = classify_document(source, extracted)
             with self.conn:
-                self.conn.execute("INSERT INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256) VALUES(?,?,?,?,?,?,?)", (source.name, str(dest), datetime.now().isoformat(timespec="seconds"), extract_document_text(dest), source.name, document_category(source), digest))
+                self.conn.execute("INSERT INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256,file_type,classification_confidence,classification_reason) VALUES(?,?,?,?,?,?,?,?,?,?)", (source.name, str(dest), datetime.now().isoformat(timespec="seconds"), extracted, source.name, category, digest, document_category(source), confidence, reason))
             self.refresh_documents()
             messagebox.showinfo("Import abgeschlossen", "Die Datei wurde lokal abgelegt. Bitte pruefe erkannte Datumsangaben selbst.")
         except (OSError, sqlite3.Error) as exc:
@@ -548,10 +801,11 @@ class App(tk.Tk):
     def refresh_documents(self) -> None:
         if not hasattr(self, "doc_tree"):
             return
-        rows = self.conn.execute("SELECT id,filename,imported_at,extracted_text,relative_path,category FROM documents ORDER BY category,relative_path COLLATE NOCASE").fetchall()
+        rows = self.conn.execute("SELECT id,filename,imported_at,extracted_text,relative_path,category,file_type,classification_confidence FROM documents ORDER BY category,relative_path COLLATE NOCASE").fetchall()
         categories = [row[0] for row in self.conn.execute("SELECT DISTINCT category FROM documents ORDER BY category")]
         values = ["Alle", *categories]
         self.doc_category_filter.configure(values=values)
+        self.doc_reclassify.configure(values=sorted(set(categories) | {"Zu pruefen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung", "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges"}))
         if self.doc_category_var.get() not in values:
             self.doc_category_var.set("Alle")
         term = self.doc_search_var.get().strip().casefold()
@@ -559,34 +813,50 @@ class App(tk.Tk):
         self.doc_tree.delete(*self.doc_tree.get_children())
         visible = 0
         for row in rows:
-            doc_id, filename, imported_at, extracted, relative, category = row
+            doc_id, filename, imported_at, extracted, relative, category, file_type, confidence = row
             if category_filter != "Alle" and category != category_filter:
                 continue
-            if term and term not in f"{filename} {relative} {category}".casefold():
+            if term and term not in f"{filename} {relative} {category} {extracted}".casefold():
                 continue
-            status = "Textvorschau" if extracted.strip() else "Nur Datei"
             folder = str(Path(relative).parent)
             if folder == ".":
                 folder = "-"
-            self.doc_tree.insert("", "end", iid=str(doc_id), values=(category, filename, folder, imported_at[:10], status))
+            tags = ("review",) if confidence in {"Niedrig", "Mittel"} or category == "Zu pruefen" else ()
+            self.doc_tree.insert("", "end", iid=str(doc_id), values=(category, filename, file_type or "-", folder, imported_at[:10], confidence), tags=tags)
             visible += 1
         self.doc_status.configure(text=f"{visible} angezeigt | {len(rows)} Dateien insgesamt")
+        self.refresh_dashboard()
 
     def show_document(self, _event=None) -> None:
         selected = self.doc_tree.selection()
         if not selected:
             return
-        row = self.conn.execute("SELECT filename,stored_path,relative_path,category,extracted_text FROM documents WHERE id=?", (int(selected[0]),)).fetchone()
+        row = self.conn.execute("SELECT filename,stored_path,relative_path,category,extracted_text,file_type,classification_confidence,classification_reason FROM documents WHERE id=?", (int(selected[0]),)).fetchone()
         if not row:
             return
-        filename, stored_path, relative, category, extracted = row
+        filename, stored_path, relative, category, extracted, file_type, confidence, reason = row
+        self.doc_reclassify_var.set(category)
         dates = sorted(set(re.findall(r"\b(?:0?[1-9]|[12]\d|3[01])[./](?:0?[1-9]|1[0-2])[./](?:20\d{2})\b", extracted)))
-        details = f"Datei: {filename}\nTyp: {category}\nOrdner: {relative}\nPfad: {stored_path}"
+        details = f"Datei: {filename}\nFormat: {file_type}\nKategorie: {category} ({confidence})\nGrund: {reason}\nOrdner: {relative}\nPfad: {stored_path}"
         if dates:
             details += "\n\nErkannte Datumsangaben (bitte im Original pruefen): " + ", ".join(dates)
         preview = extracted[:16000] if extracted else "Fuer diesen Dateityp ist keine Textvorschau verfuegbar. Die Originaldatei wurde lokal abgelegt."
         self.doc_text.delete("1.0", "end")
         self.doc_text.insert("1.0", details + "\n\n--- Vorschau ---\n" + preview)
+
+    def save_document_category(self) -> None:
+        selected = self.doc_tree.selection()
+        if not selected:
+            messagebox.showinfo("Kategorie", "Bitte zuerst eine Datei auswaehlen.")
+            return
+        category = self.doc_reclassify_var.get()
+        if not category:
+            return
+        with self.conn:
+            self.conn.execute("UPDATE documents SET category=?,classification_confidence='Manuell',classification_reason='Vom Benutzer geprueft oder geaendert' WHERE id=?", (category, int(selected[0])))
+        self.refresh_documents()
+        self.doc_tree.selection_set(selected[0])
+        self.show_document()
 
     def open_document(self) -> None:
         selected = self.doc_tree.selection()
@@ -608,6 +878,7 @@ class App(tk.Tk):
         self.deadline_tree.delete(*self.deadline_tree.get_children())
         for row in self.conn.execute("SELECT id,due_date,title,status,note FROM deadlines ORDER BY due_date"):
             self.deadline_tree.insert("", "end", iid=str(row[0]), values=(row[1], row[2], row[3], row[4]))
+        self.refresh_dashboard()
 
     def add_deadline(self) -> None:
         dialog = tk.Toplevel(self)

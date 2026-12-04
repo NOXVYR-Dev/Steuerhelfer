@@ -1,24 +1,27 @@
 # Steuerhelfer fuer Windows
 
-Lokale Windows-Desktop-App fuer CSV-Buchungen, Finanzamtsschreiben und Fristen. Steuer- und Kontodaten bleiben im Benutzerprofil unter `%LOCALAPPDATA%\Steuerhelfer\data`.
+Lokale Windows-Desktop-App zum Sammeln und Vorsortieren von Unterlagen fuer ein kleines Gewerbe. Steuer- und Kontodaten bleiben im Benutzerprofil unter `%LOCALAPPDATA%\Steuerhelfer\data`.
 
-## Gewerbe-Ordner importieren
+## Funktionen
 
-Im Reiter **Schreiben** auf **Gewerbe-Ordner importieren** klicken und den lokal verfuegbaren Ordner auswaehlen. Die App kopiert Dateien und Unterordner in ihr lokales Archiv, erkennt Dateitypen, entfernt Dubletten anhand des SHA-256-Hashes und bietet Suche, Filter, Textvorschau sowie das Oeffnen des Originals.
+- Dateien und ganze Ordner per Drag-and-drop oder Dateiauswahl importieren; Unterordner werden mit uebernommen.
+- PDF, CSV, TXT, XLSX, XLS, ODS, DOCX, EML, MSG und gaengige Bildformate werden erkannt. Andere Dateitypen werden ebenfalls lokal archiviert und als "Zu pruefen" einsortiert.
+- Textvorschau fuer haeufige Formate. Eingescannte PDFs und Bilder werden mit gebuendelter deutscher/englischer OCR ausgelesen.
+- Vorschlaege fuer Finanzamt, Kontoauszuege, Plattformabrechnungen, Buchhaltung, Belege und Vertraege. Treffer mit niedriger Sicherheit werden sichtbar markiert; Kategorien koennen manuell geaendert werden.
+- Volltextsuche, Vorschau, erkannte Datumsangaben und Zugriff auf die lokal archivierte Originaldatei.
+- CSV-Kontoauszuege mit frei zuordenbaren Spalten importieren und Buchungen als CSV exportieren.
+- Uebersicht mit Belegbestand, Pruefbedarf, Fristen sowie Einnahmen und Ausgaben.
+- Updates aus GitHub Releases installieren; nach dem Update startet die App automatisch wieder.
 
-PDF, CSV, TXT, XLSX und DOCX erhalten, soweit moeglich, eine Textvorschau. Scans, Bilder und nicht unterstuetzte Dateiformate werden trotzdem archiviert; OCR fuer Scans ist noch nicht enthalten. CSV-Dateien werden im Archiv angezeigt, aber nicht automatisch als Buchungen verbucht: dafuer muss die passende Spaltenzuordnung bestaetigt werden.
+Die Ordnerauswahl funktioniert mit lokal verfuegbaren Ordnern, zum Beispiel mit Google Drive fuer Desktop oder einem heruntergeladenen Ordner. Der Import laedt nichts ins Internet hoch und veraendert die Drive-Originale nicht.
 
-Der Ordner muss auf Windows lokal verfuegbar sein, zum Beispiel ueber Google Drive fuer Desktop oder als heruntergeladener und entpackter Ordner. Der Import laedt nichts ins Internet hoch und veraendert die Drive-Originale nicht.
+## Build und Release
 
-## Windows-Installer und Updates
+GitHub Actions baut den Windows-Installer aus Versions-Tags wie `v0.3.0`. Der Workflow installiert die Abhaengigkeiten, OCR-Engine und deutsche Sprachdaten, baut die App mit PyInstaller und veroeffentlicht `Steuerhelfer-Setup.exe` als Release-Asset.
 
-Der Installer wird auf GitHub Actions fuer Windows x64 gebaut. Benoetigt werden Python 3.12, PyInstaller und Inno Setup 6; der Workflow installiert die Build-Abhaengigkeiten automatisch.
+Fuer einen lokalen Build werden Python 3.12, Inno Setup 6, Tesseract OCR sowie `deu.traineddata` benoetigt. `build_windows.ps1` prueft die OCR-Voraussetzungen.
 
-1. Einen Versions-Tag wie `v0.2.0` pushen.
-2. GitHub Actions baut `Steuerhelfer-Setup.exe` und haengt den Installer an die GitHub Release.
-3. Installierte Apps pruefen beim Start auf neuere Releases und fragen vor der Installation.
+Die SQLite-Datenbank und importierten Schreiben liegen im Benutzerprofil und werden durch App-Updates nicht ueberschrieben. Die persoenliche Datei `data/drive_summary.json` ist von Git ausgeschlossen und nicht Teil des oeffentlichen Installers.
 
-Die SQLite-Datenbank, importierten Schreiben und Drive-Zusammenfassung liegen im Benutzerprofil und werden durch App-Updates nicht ueberschrieben. Die persoenliche Datei `data/drive_summary.json` ist in `.gitignore` ausgeschlossen und nicht Teil des oeffentlichen Installers.
-
-Die App erstellt oder uebermittelt keine Steuererklaerungen. Erkannte Datumsangaben sind Hinweise und muessen am Original geprueft werden.
+Die App erstellt oder uebermittelt keine Steuererklaerungen. Automatische Kategorien und Datumsangaben sind Vorschlaege und muessen am Original geprueft werden. Die CSV-Buchungsspalten muessen beim Import bestaetigt werden.
 

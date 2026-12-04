@@ -13,6 +13,8 @@ pyinstaller --noconfirm --clean --onedir --windowed --name Steuerhelfer `
   --add-data "version.txt;." `
   --add-data "update_config.json;." `
   --collect-all pypdf `
+  --collect-all openpyxl `
+  --collect-all docx `
   main.py
 
 iscc.exe /DAppVersion=0.1.0 Steuerhelfer.iss

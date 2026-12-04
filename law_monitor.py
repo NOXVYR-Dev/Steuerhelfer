@@ -15,6 +15,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html.parser import HTMLParser
+from queue import Empty, Queue
 from tkinter import ttk
 
 from ui_theme import MUTED, current_color
@@ -150,13 +151,18 @@ class LawMonitor(ttk.Frame):
             checked TEXT NOT NULL, error TEXT NOT NULL)""")
         self.conn.commit()
         self.running = False
+        self.active_results = {}
         self.summary = ttk.Label(self, style="Muted.TLabel")
         self.summary.pack(side="left")
         ttk.Button(self, text="Rechtsstand", command=self.show_sources).pack(side="right")
         self.retry_button = ttk.Button(self, text="Erneut prüfen", command=self.start_check)
         self.retry_button.pack(side="right", padx=(0, 7))
         self.refresh_badge()
-        self.after(750, self.poll)
+        self.after(750, self.startup_check)
+
+    def startup_check(self):
+        self.show_sources()
+        self.poll()
 
     def poll(self):
         self.start_check()
@@ -194,18 +200,46 @@ class LawMonitor(ttk.Frame):
         if self.running:
             return
         self.running = True
+        self.active_results = {}
+        self.check_queue = Queue()
+        self.check_snapshot = self.entries()
         self.refresh_badge()
+        if self.dialog_open():
+            self.fill_source_list()
 
         def worker():
+            def read_source(source):
+                try:
+                    return public_fingerprint(source[2], source[3])
+                except Exception:
+                    return None, "Unerwarteter Fehler beim Lesen der Quelle"
+
             with ThreadPoolExecutor(max_workers=5) as pool:
-                checks = pool.map(lambda source: public_fingerprint(source[2], source[3]), SOURCES)
-                results = list(zip(SOURCES, checks))
-            try:
-                self.after(0, self.save_checks, results)
-            except (RuntimeError, tk.TclError):
-                pass
+                for source, result in zip(SOURCES, pool.map(read_source, SOURCES)):
+                    self.check_queue.put((source, result))
 
         threading.Thread(target=worker, daemon=True).start()
+        self.after(80, self.next_result)
+
+    def dialog_open(self):
+        return getattr(self, "source_dialog", None) is not None and self.source_dialog.winfo_exists()
+
+    def next_result(self):
+        try:
+            source, result = self.check_queue.get_nowait()
+        except Empty:
+            self.after(100, self.next_result)
+            return
+        key = source[0]
+        self.active_results[key] = (source, result)
+        if self.dialog_open():
+            self.fill_source_list()
+            if not self.source_tree.selection():
+                self.source_tree.see(key)
+        if len(self.active_results) == len(SOURCES):
+            self.save_checks(self.active_results.values())
+        else:
+            self.after(65, self.next_result)
 
     def save_checks(self, results):
         old = self.entries()
@@ -224,30 +258,50 @@ class LawMonitor(ttk.Frame):
             self.fill_source_list()
 
     def fill_source_list(self):
-        records = self.entries()
+        records = self.check_snapshot if self.running else self.entries()
         prior_selection = self.source_tree.selection()
         changed_rows = []
-        self.source_tree.delete(*self.source_tree.get_children())
+        self.source_tree.tag_configure("passed", foreground=current_color(self, "#17633a"))
         self.source_tree.tag_configure("changed", foreground=current_color(self, "#8a4b08"))
+        self.source_tree.tag_configure("failed", foreground=current_color(self, "#a32332"))
+        self.source_tree.tag_configure("waiting", foreground=current_color(self, MUTED))
         for key, label, _, _ in SOURCES:
             baseline, latest, checked, error = records.get(key, ("", "", "", ""))
-            changed = bool(baseline and latest != baseline)
-            if changed:
-                status = "Änderung erkannt" if not error else "Änderung erkannt · Abruf offen"
-                changed_rows.append(key)
-            elif error:
-                status = "Grund nicht gespeichert" if error == "Abruf fehlgeschlagen" else error
-            elif not baseline:
-                status = "Noch nicht geprüft"
+            live = self.active_results.get(key) if self.running else None
+            if self.running and live is None:
+                marker, status, tag = "…", "Wartet auf Ergebnis", "waiting"
             else:
-                status = "Entspricht dem Vergleichsstand"
-            self.source_tree.insert("", "end", iid=key, values=(label, status, checked or "–"),
-                                    tags=("changed",) if changed else ())
-        if prior_selection:
-            self.source_tree.selection_set(prior_selection)
-        elif changed_rows:
+                if live:
+                    digest, error = live[1]
+                    if digest:
+                        baseline, latest = baseline or digest, digest
+                        checked = datetime.now().strftime("%d.%m.%Y %H:%M")
+                changed = bool(baseline and latest != baseline)
+                if error:
+                    status = "Grund nicht gespeichert" if error == "Abruf fehlgeschlagen" else error
+                    marker, tag = "✕", "failed"
+                elif changed:
+                    marker, status, tag = "△", "Änderung erkannt", "changed"
+                    changed_rows.append(key)
+                elif not baseline:
+                    marker, status, tag = "–", "Noch nicht geprüft", "waiting"
+                else:
+                    marker, status, tag = "✓", "Entspricht dem Vergleichsstand", "passed"
+            values = (marker, label, status, checked or "–")
+            if self.source_tree.exists(key):
+                self.source_tree.item(key, values=values, tags=(tag,))
+            else:
+                self.source_tree.insert("", "end", iid=key, values=values, tags=(tag,))
+        if not prior_selection and changed_rows and not self.running:
             self.source_tree.selection_set(changed_rows[0])
             self.source_tree.see(changed_rows[0])
+        completed = len(self.active_results) if self.running else sum(key in records for key, *_ in SOURCES)
+        self.progress.configure(value=completed)
+        status_text = f"{completed} von {len(SOURCES)} Quellen geprüft"
+        if self.running and completed < len(SOURCES):
+            status_text += f" · Warte auf: {SOURCES[completed][1]}"
+        self.progress_text.configure(text=status_text)
+        self.close_button.configure(text="Im Hintergrund weiter" if self.running else "Schließen")
         self.show_attempt()
 
     def show_attempt(self, _event=None):
@@ -255,6 +309,11 @@ class LawMonitor(ttk.Frame):
         record = self.entries().get(selected[0]) if selected else None
         attempt = getattr(self, "last_attempt", "")
         when = f"Prüfung beendet um {attempt}." if attempt else ""
+        if self.running:
+            live = self.active_results.get(selected[0]) if selected else None
+            label = self.source_tree.set(selected[0], "state") if live else "Die Liste zeigt die Ergebnisse, sobald sie eingehen."
+            self.attempt_label.configure(text=label)
+            return
         if record:
             old, new, checked, error = record
             if error == "Abruf fehlgeschlagen":
@@ -278,7 +337,7 @@ class LawMonitor(ttk.Frame):
         self.source_dialog = dialog = tk.Toplevel(self)
         dialog.title("Rechtsstand · Amtliche Quellen")
         dialog.transient(self.winfo_toplevel())
-        dialog.geometry("800x490")
+        dialog.geometry("900x570")
         dialog.minsize(630, 400)
         panel = ttk.Frame(dialog, padding=16)
         panel.pack(fill="both", expand=True)
@@ -288,12 +347,18 @@ class LawMonitor(ttk.Frame):
         self.dialog_retry_button = ttk.Button(top, text="Erneut prüfen", style="Primary.TButton", command=self.start_check)
         self.dialog_retry_button.pack(side="right")
         ttk.Label(panel, text=f"Quellenauswahl geprüft am {RULES_REVIEWED}. Die App prüft beim Start und alle sechs Stunden, solange sie offen ist. Der erste Abruf speichert den Vergleichsstand. Änderungen an App-Regeln folgen nach fachlicher Prüfung.", style="Muted.TLabel", wraplength=670, justify="left").pack(anchor="w", pady=(5, 9))
+        progress_row = ttk.Frame(panel)
+        progress_row.pack(fill="x", pady=(0, 9))
+        self.progress_text = ttk.Label(progress_row, style="Muted.TLabel")
+        self.progress_text.pack(anchor="w", pady=(0, 4))
+        self.progress = ttk.Progressbar(progress_row, maximum=len(SOURCES), mode="determinate")
+        self.progress.pack(fill="x")
         area = ttk.Frame(panel)
         area.pack(fill="both", expand=True)
-        self.source_tree = ttk.Treeview(area, columns=("name", "state", "checked"), show="headings", selectmode="browse")
-        for key, title, size in (("name", "Amtliche Quelle", 295), ("state", "Status", 240), ("checked", "Zuletzt erreichbar", 150)):
+        self.source_tree = ttk.Treeview(area, columns=("mark", "name", "state", "checked"), show="headings", selectmode="browse")
+        for key, title, size in (("mark", "", 36), ("name", "Amtliche Quelle", 330), ("state", "Status", 265), ("checked", "Zuletzt erreichbar", 150)):
             self.source_tree.heading(key, text=title)
-            self.source_tree.column(key, width=size)
+            self.source_tree.column(key, width=size, stretch=key != "mark", anchor="center" if key == "mark" else "w")
         scrollbar = ttk.Scrollbar(area, orient="vertical", command=self.source_tree.yview)
         self.source_tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
@@ -308,9 +373,12 @@ class LawMonitor(ttk.Frame):
         controls = ttk.Frame(panel)
         controls.pack(fill="x", pady=(9, 0))
         ttk.Button(controls, text="Quelle öffnen", command=open_selected).pack(side="left")
-        self.attempt_label = ttk.Label(controls, style="Muted.TLabel", wraplength=530, justify="left")
-        self.attempt_label.pack(side="left", padx=12)
+        self.close_button = ttk.Button(controls, text="Schließen", command=dialog.destroy)
+        self.close_button.pack(side="right")
+        self.attempt_label = ttk.Label(panel, style="Muted.TLabel", wraplength=780, justify="left")
+        self.attempt_label.pack(fill="x", pady=(7, 0))
         self.source_tree.bind("<Double-1>", lambda _event: open_selected())
         self.source_tree.bind("<<TreeviewSelect>>", self.show_attempt)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
         self.fill_source_list()
         self.refresh_badge()

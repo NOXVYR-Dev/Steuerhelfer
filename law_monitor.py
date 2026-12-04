@@ -17,7 +17,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 from tkinter import ttk
 
-from ui_theme import MUTED, TEAL, current_color
+from ui_theme import MUTED, current_color
 from updater import CURRENT_VERSION
 
 
@@ -167,17 +167,19 @@ class LawMonitor(ttk.Frame):
                 in self.conn.execute("SELECT key,baseline,latest,checked,error FROM law_source_checks")}
 
     def refresh_badge(self):
-        records = self.entries()
+        stored = self.entries()
+        records = {key: stored.get(key, ("", "", "", "")) for key, *_ in SOURCES}
         changes = sum(bool(old and new and old != new) for old, new, _, _ in records.values())
         errors = sum(bool(error) for _, _, _, error in records.values())
+        unchecked = sum(not latest and not error for _, latest, _, error in records.values())
         if self.running:
             message, color = "●  Amtliche Quellen werden geprüft …", MUTED
         elif changes:
             message, color = f"●  {changes} amtliche {'Quelle geändert' if changes == 1 else 'Quellen geändert'} · prüfen", "#8a4b08"
         elif errors:
             message, color = f"●  Quellenprüfung unvollständig · {errors} Abrufe offen", "#8a4b08"
-        elif records:
-            message, color = "●  Amtliche Quellen abgeglichen", TEAL
+        elif not unchecked:
+            message, color = "●  Quellenprüfung: Up to Date", "#17633a"
         else:
             message, color = "●  Amtliche Quellen noch nicht abgeglichen", MUTED
         self.summary.configure(text=message, foreground=current_color(self, color))

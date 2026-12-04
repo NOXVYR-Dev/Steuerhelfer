@@ -18,6 +18,7 @@ DARK_COLORS = {
     BG: "#121a28", PAPER: "#1d293b", INK: "#eaf1fc", MUTED: "#aec0d8",
     LINE: "#3d5069", TEAL: "#77dece", MINT: "#183f3b",
     "#52606d": "#b2c4dc", "#8a4b08": "#ffcc8f", "#9dccbf": "#44877f",
+    "#17633a": "#80e3a9",
     "#344054": "#c5d5e9", "#172b4d": "#edf5ff", "#d8dee8": "#41546b",
     "#eaf2ff": "#243a55", "#fff0d6": "#4c3824", "#e9f7ef": "#204032",
     "#fde8e7": "#462c39", "#8190a3": "#8496ae",

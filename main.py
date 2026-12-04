@@ -32,7 +32,7 @@ from field_help import HelpIcon
 from law_monitor import LawMonitor
 from tax_guide import TaxGuide
 from tax_calendar import TaxCalendar
-from ui_theme import BG, INK, NAVY, PAPER, configure_theme, current_color, recolor
+from ui_theme import BG, INK, NAVY, PAPER, configure_theme, current_color, present_window, recolor
 from year_workflow import YearWorkflow
 
 
@@ -413,6 +413,7 @@ class App(TkinterDnD.Tk):
         self.apply_appearance()
         self.register_drag_targets(self)
         self.refresh_all()
+        self.after_idle(present_window, self)
         self.after(2500, self.poll_updates)
 
     def _build(self) -> None:

@@ -18,7 +18,7 @@ from html.parser import HTMLParser
 from queue import Empty, Queue
 from tkinter import ttk
 
-from ui_theme import MUTED, current_color
+from ui_theme import MUTED, current_color, present_window
 from updater import CURRENT_VERSION
 
 
@@ -162,6 +162,7 @@ class LawMonitor(ttk.Frame):
 
     def startup_check(self):
         self.show_sources()
+        present_window(self.source_dialog)
         self.poll()
 
     def poll(self):

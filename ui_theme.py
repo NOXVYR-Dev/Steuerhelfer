@@ -3,6 +3,7 @@
 import ctypes
 import math
 import tkinter as tk
+from ctypes import wintypes
 
 
 BG = "#f3f6fa"
@@ -95,6 +96,26 @@ def motion_enabled():
         return bool(ok and value.value)
     except AttributeError:
         return False
+
+
+def present_window(window):
+    """Raise a newly opened window once, without leaving it always on top."""
+    window.deiconify()
+    window.update_idletasks()
+    window.attributes("-topmost", True)
+    window.lift()
+    try:
+        handle = wintypes.HWND(int(str(window.wm_frame()), 0))
+        ctypes.windll.user32.SetForegroundWindow(handle)
+    except (AttributeError, ValueError):
+        pass
+    window.focus_force()
+
+    def clear_topmost():
+        if window.winfo_exists():
+            window.attributes("-topmost", False)
+
+    window.after(180, clear_topmost)
 
 
 class GuideIllustration(tk.Canvas):

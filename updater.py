@@ -79,7 +79,7 @@ $installer = {ps_quote(str(installer))}
 $app = {ps_quote(str(installed_app))}
 try {{ Wait-Process -Id $processId -ErrorAction SilentlyContinue }} catch {{ }}
 $setup = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -Wait -PassThru
-if ($setup.ExitCode -eq 0 -and (Test-Path -LiteralPath $app)) {{ Start-Process -FilePath $app }}
+if ($setup.ExitCode -eq 0 -and (Test-Path -LiteralPath $app)) {{ Start-Process -FilePath $app -WindowStyle Normal }}
 '''
     handoff.write_text(script, encoding="utf-8-sig")
     powershell = os.environ.get("SystemRoot", r"C:\Windows") + r"\System32\WindowsPowerShell\v1.0\powershell.exe"

@@ -3,6 +3,7 @@
 import tkinter as tk
 import webbrowser
 from tkinter import ttk
+from number_check import open_number_check
 
 from tax_guide import YEARS
 from ui_theme import BG, INK, LINE, MUTED, TEAL
@@ -40,6 +41,8 @@ class YearWorkflow(ttk.Frame):
             row.pack(fill="x", pady=(0, 5))
             tk.Label(row, text=f"{index:02d}", bg=BG, fg=TEAL, font=("Segoe UI Semibold", 11), width=3).pack(side="left")
             ttk.Button(row, text=action, command=command, width=16).pack(side="right")
+            if key == "review":
+                ttk.Button(row, text="Zahlencheck", command=self.check_numbers).pack(side="right", padx=(0, 7))
             copy = tk.Frame(row, bg=BG)
             copy.pack(side="left", fill="x", expand=True, padx=8)
             tk.Label(copy, text=title, bg=BG, fg=INK, font=("Segoe UI Semibold", 11)).pack(anchor="w")
@@ -53,6 +56,9 @@ class YearWorkflow(ttk.Frame):
         ttk.Checkbutton(closing, text="Erklärung übermittelt", variable=self.submitted, command=self.save_milestones).pack(side="left")
         ttk.Checkbutton(closing, text="Steuerbescheid abgeglichen", variable=self.notice_reviewed, command=self.save_milestones).pack(side="left", padx=14)
         self.refresh()
+
+    def check_numbers(self):
+        open_number_check(self, self.conn, self.guide.active_year, self.guide.answers)
 
     def change_year(self, _event):
         self.guide.year.set(self.year.get())

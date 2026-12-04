@@ -2,7 +2,7 @@
 
 import tkinter as tk
 
-from ui_theme import INK, LINE, MINT, PAPER, TEAL
+from ui_theme import INK, LINE, MINT, PAPER, TEAL, current_color, recolor
 
 
 class HelpIcon(tk.Button):
@@ -22,6 +22,7 @@ class HelpIcon(tk.Button):
         self.bind("<Escape>", self.hide)
         self.bind("<Return>", lambda _event: self.toggle())
         self.bind("<Destroy>", self.hide, add="+")
+        recolor(self, current_color(self, PAPER) != PAPER)
 
     def schedule(self, _event=None):
         if self.pending is None and self.popup is None:
@@ -49,6 +50,7 @@ class HelpIcon(tk.Button):
                  wraplength=310, justify="left").pack(anchor="w")
         tk.Label(card, text=self.explanation, font=("Segoe UI", 11), bg=PAPER, fg=INK,
                  wraplength=310, justify="left").pack(anchor="w", pady=(5, 0))
+        recolor(popup, current_color(self, PAPER) != PAPER)
         popup.update_idletasks()
         width, height = popup.winfo_reqwidth(), popup.winfo_reqheight()
         owner = self.winfo_toplevel()
@@ -70,4 +72,5 @@ class HelpIcon(tk.Button):
             self.pending = None
         if self.popup is not None:
             popup, self.popup = self.popup, None
-            popup.destroy()
+            if popup.winfo_exists():
+                popup.destroy()

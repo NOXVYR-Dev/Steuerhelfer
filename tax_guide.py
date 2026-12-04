@@ -8,7 +8,7 @@ from decimal import Decimal
 from tkinter import messagebox, ttk
 from field_help import HelpIcon
 from review_coach import ReviewCoach, build_checks
-from ui_theme import BG, INK, LINE, MINT, MUTED, PAPER, TEAL, GuideIllustration
+from ui_theme import BG, INK, LINE, MINT, MUTED, PAPER, TEAL, GuideIllustration, current_color, recolor
 
 
 YEARS = ("2025", "2026")
@@ -204,7 +204,7 @@ class TaxGuide(ttk.Frame):
         self.illustration.pack(fill="x", padx=6, pady=(6, 0))
         pointer = tk.Canvas(sidebar, bg=BG, height=12, highlightthickness=0)
         pointer.pack(fill="x", padx=12)
-        pointer.create_polygon(16, 12, 27, 1, 38, 12, fill=MINT, outline="")
+        pointer.create_polygon(16, 12, 27, 1, 38, 12, fill=MINT, outline="", tags=("theme-fill",))
         bubble = tk.Frame(sidebar, bg=MINT, padx=12, pady=10)
         bubble.pack(fill="x", padx=12)
         self.tip_title = tk.Label(bubble, bg=MINT, fg=TEAL, font=("Segoe UI Semibold", 11), wraplength=198, justify="left")
@@ -220,7 +220,7 @@ class TaxGuide(ttk.Frame):
         self.next.pack(side="right")
         sources = tk.Menubutton(footer, text="Amtliche Quellen", bg=PAPER, fg=TEAL, activebackground=MINT,
                                relief="flat", padx=12, pady=6, font=("Segoe UI Semibold", 10), takefocus=True)
-        menu = tk.Menu(sources, tearoff=False)
+        menu = tk.Menu(sources, tearoff=False, bg=PAPER, fg=INK, activebackground=MINT, activeforeground=INK)
         for label, url in SOURCES:
             menu.add_command(label=label, command=lambda address=url: webbrowser.open(address))
         sources.configure(menu=menu)
@@ -391,7 +391,7 @@ class TaxGuide(ttk.Frame):
             ttk.Label(form, text="EUR").grid(row=i, column=3)
             HelpIcon(form, title, "Übernehmt den Ergebnisbetrag aus dieser Mein-ELSTER-Berechnung. Wählt »Erstattung« oder »Nachzahlung« und gebt den Betrag ohne Minuszeichen ein.").grid(row=i, column=4, padx=(4, 0))
         result = tk.StringVar()
-        ttk.Label(panel, textvariable=result, foreground=TEAL, wraplength=560, justify="left", font=("Segoe UI Semibold", 10)).pack(fill="x", pady=(12, 4))
+        ttk.Label(panel, textvariable=result, foreground=current_color(self, TEAL), wraplength=560, justify="left", font=("Segoe UI Semibold", 11)).pack(fill="x", pady=(12, 4))
 
         def compare():
             amounts = {}
@@ -465,7 +465,7 @@ class TaxGuide(ttk.Frame):
             frame = ttk.Frame(self.body)
             frame.pack(fill="both", expand=True, pady=8)
             text = tk.Text(frame, wrap="word", font=("Segoe UI", 11), padx=10, pady=8, width=1, height=12,
-                           bg=BG, fg=INK, relief="flat", highlightthickness=0)
+                           bg=BG, fg=INK, insertbackground=INK, relief="flat", highlightthickness=0)
             scroll = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
             text.configure(yscrollcommand=scroll.set)
             scroll.pack(side="right", fill="y")
@@ -475,6 +475,7 @@ class TaxGuide(ttk.Frame):
         self.back.configure(state="disabled" if self.step == 0 else "normal")
         self.next.configure(state="disabled" if not fields else "normal")
         self.refresh_tip()
+        recolor(self, getattr(self.winfo_toplevel(), "dark_mode", False))
         register_drag = getattr(self.winfo_toplevel(), "register_drag_targets", None)
         if register_drag:
             register_drag(self.body)

@@ -31,7 +31,7 @@ from updater import CURRENT_VERSION, download_and_install, get_update
 from field_help import HelpIcon
 from tax_guide import TaxGuide
 from tax_calendar import TaxCalendar
-from ui_theme import BG, NAVY, PAPER, configure_theme
+from ui_theme import BG, INK, NAVY, PAPER, configure_theme, current_color, recolor
 from year_workflow import YearWorkflow
 
 
@@ -58,6 +58,9 @@ def connect() -> sqlite3.Connection:
             id INTEGER PRIMARY KEY, title TEXT NOT NULL, due_date TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'Offen', note TEXT NOT NULL DEFAULT '',
             source_document INTEGER, FOREIGN KEY(source_document) REFERENCES documents(id)
+        );
+        CREATE TABLE IF NOT EXISTS app_preferences (
+            name TEXT PRIMARY KEY, value TEXT NOT NULL
         );
     """)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(documents)")}
@@ -394,16 +397,17 @@ class App(TkinterDnD.Tk):
         self.geometry("1120x735")
         self.minsize(890, 640)
         self.conn = connect()
+        preference = self.conn.execute("SELECT value FROM app_preferences WHERE name='appearance'").fetchone()
+        self.dark_mode = preference is None or preference[0] == "dark"
         APP_HOME.mkdir(parents=True, exist_ok=True)
         summary_path = DATA / "drive_summary.json"
         seed_summary = ROOT / "data" / "drive_summary.json"
         if not summary_path.exists() and seed_summary.exists():
             shutil.copy2(seed_summary, summary_path)
         self.style = ttk.Style(self)
-        configure_theme(self.style)
         self.option_add("*TCombobox*Listbox.font", "{Segoe UI} 11")
-        self.configure(background=BG)
         self._build()
+        self.apply_appearance()
         self.register_drag_targets(self)
         self.refresh_all()
         self.after(2500, lambda: self.check_for_updates(manual=False))
@@ -418,11 +422,15 @@ class App(TkinterDnD.Tk):
         mark.create_line(16, 20, 19, 23, 24, 17, fill=NAVY, width=2)
         brand = tk.Frame(header, background=NAVY)
         brand.pack(side="left")
-        tk.Label(brand, text="Steuerhelfer", font=("Segoe UI Semibold", 21), bg=NAVY, fg=PAPER).pack(anchor="w")
+        tk.Label(brand, text="Steuerhelfer", font=("Segoe UI Semibold", 21), bg=NAVY, fg="#f5faff").pack(anchor="w")
         tk.Label(brand, text="Unterlagen, Buchungen und Steuertermine", font=("Segoe UI", 11), bg=NAVY, fg="#c1d1e4").pack(anchor="w")
         self.update_button = ttk.Button(header, text="Nach Updates suchen", command=lambda: self.check_for_updates(manual=True))
         self.update_button.pack(side="right", padx=2)
-        tk.Label(header, text=f"Version {CURRENT_VERSION}", bg=NAVY, fg="#c1d1e4", font=("Segoe UI", 10)).pack(side="right", padx=14)
+        appearance = tk.Frame(header, background=NAVY)
+        appearance.pack(side="right", padx=14)
+        tk.Label(appearance, text=f"Version {CURRENT_VERSION}", bg=NAVY, fg="#c1d1e4", font=("Segoe UI", 10)).pack(anchor="e", pady=(0, 3))
+        self.appearance_button = ttk.Button(appearance, command=self.toggle_appearance)
+        self.appearance_button.pack(anchor="e")
         self.tabs = ttk.Notebook(self)
         self.tabs.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.overview = ttk.Frame(self.tabs, padding=18)
@@ -447,6 +455,24 @@ class App(TkinterDnD.Tk):
         self._build_deadlines()
         self._build_tasks()
         self.tabs.bind("<<NotebookTabChanged>>", self.refresh_workflow)
+
+    def apply_appearance(self):
+        configure_theme(self.style, self.dark_mode)
+        self.configure(background=current_color(self, BG))
+        self.option_add("*TCombobox*Listbox.background", current_color(self, PAPER))
+        self.option_add("*TCombobox*Listbox.foreground", current_color(self, INK))
+        self.option_add("*TCombobox*Listbox.selectBackground", "#254d49" if self.dark_mode else "#d9eee9")
+        self.option_add("*TCombobox*Listbox.selectForeground", current_color(self, INK))
+        recolor(self, self.dark_mode)
+        self.appearance_button.configure(text="Dunkelmodus: An" if self.dark_mode else "Dunkelmodus: Aus")
+        self.doc_tree.tag_configure("review", background=current_color(self, "#fff0d6"), foreground=current_color(self, INK))
+
+    def toggle_appearance(self):
+        dark = not self.dark_mode
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO app_preferences VALUES ('appearance', ?)", ("dark" if dark else "light",))
+        self.dark_mode = dark
+        self.apply_appearance()
 
     def open_workflow_tab(self, key):
         if key == "tax_calendar":
@@ -566,7 +592,8 @@ class App(TkinterDnD.Tk):
         ttk.Label(self.overview, text="Gesichtete Zahlen aus dem Gewerbeordner; bitte mit Originalunterlagen abgleichen.", wraplength=900, foreground="#52606d").pack(anchor="w", pady=(0, 8))
         self.summary_cards = ttk.Frame(self.overview)
         self.summary_cards.pack(fill="x", pady=(0, 10))
-        self.review_box = tk.Text(self.overview, height=13, wrap="word", font=("Segoe UI", 11), relief="solid", borderwidth=1)
+        self.review_box = tk.Text(self.overview, height=13, wrap="word", font=("Segoe UI", 11), relief="solid", borderwidth=1,
+                                  bg=PAPER, fg=INK, insertbackground=INK)
         self.review_box.pack(fill="both", expand=True)
         self.review_box.configure(state="disabled")
         ttk.Label(self.overview, text="Hinweis: Das Programm berechnet keine Steuer und sendet nichts ans Finanzamt oder ELSTER.", foreground="#8a4b08", wraplength=900).pack(anchor="w", pady=(12, 0))
@@ -650,7 +677,8 @@ class App(TkinterDnD.Tk):
         ttk.Button(preview_bar, text="Kategorie speichern", command=self.save_document_category).pack(side="left", padx=(0, 10))
         ttk.Button(preview_bar, text="Titel ändern", command=self.rename_document).pack(side="left")
         ttk.Button(preview_bar, text="Originaldatei öffnen", command=self.open_document).pack(side="right")
-        self.doc_text = tk.Text(self.letters, height=8, wrap="word", font=("Segoe UI", 11), relief="solid", borderwidth=1)
+        self.doc_text = tk.Text(self.letters, height=8, wrap="word", font=("Segoe UI", 11), relief="solid", borderwidth=1,
+                                bg=PAPER, fg=INK, insertbackground=INK)
         self.doc_text.pack(fill="both", expand=True)
         self.doc_tree.bind("<<TreeviewSelect>>", self.show_document)
         self.doc_tree.bind("<Double-1>", lambda _event: self.open_document())
@@ -699,6 +727,7 @@ class App(TkinterDnD.Tk):
             tk.Label(card, text=value, bg=color, fg="#172b4d", font=("Segoe UI", 20, "bold")).pack(anchor="w", pady=(2, 0))
             tk.Label(card, text=detail, bg=color, fg="#52606d", font=("Segoe UI", 10), wraplength=215, justify="left").pack(anchor="w", pady=(2, 0))
             self.dashboard_cards.columnconfigure(index, weight=1, uniform="dashboard")
+        recolor(self.dashboard_cards, self.dark_mode)
 
     def import_drive_summary(self) -> None:
         source = filedialog.askopenfilename(title="Drive-Zusammenfassung auswählen", filetypes=(("JSON-Dateien", "*.json"),))

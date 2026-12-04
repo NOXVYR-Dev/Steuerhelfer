@@ -14,29 +14,72 @@ NAVY = "#10233f"
 TEAL = "#006c66"
 MINT = "#e7f6f2"
 
+DARK_COLORS = {
+    BG: "#121a28", PAPER: "#1d293b", INK: "#eaf1fc", MUTED: "#aec0d8",
+    LINE: "#3d5069", TEAL: "#77dece", MINT: "#183f3b",
+    "#52606d": "#b2c4dc", "#8a4b08": "#ffcc8f", "#9dccbf": "#44877f",
+    "#344054": "#c5d5e9", "#172b4d": "#edf5ff", "#d8dee8": "#41546b",
+    "#eaf2ff": "#243a55", "#fff0d6": "#4c3824", "#e9f7ef": "#204032",
+    "#fde8e7": "#462c39", "#8190a3": "#8496ae",
+}
 
-def configure_theme(style):
-    style.theme_use("clam")
-    style.configure(".", font=("Segoe UI", 11), background=PAPER, foreground=INK)
-    style.configure("TFrame", background=PAPER)
-    style.configure("TLabel", background=PAPER, foreground=INK)
-    style.configure("Muted.TLabel", foreground=MUTED)
-    style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 3, 0, 0))
-    style.configure("TNotebook.Tab", padding=(11, 9), font=("Segoe UI Semibold", 11), borderwidth=0, background=BG, foreground=MUTED)
-    style.map("TNotebook.Tab", background=[("selected", PAPER), ("active", MINT)], foreground=[("selected", TEAL)])
-    style.configure("TButton", padding=(12, 7), background=PAPER, bordercolor=LINE, lightcolor=PAPER, darkcolor=PAPER)
-    style.map("TButton", background=[("active", MINT), ("pressed", "#d5eee8")], foreground=[("disabled", "#8190a3")])
-    style.configure("Primary.TButton", font=("Segoe UI Semibold", 11), background=TEAL, foreground=PAPER, bordercolor=TEAL, lightcolor=TEAL, darkcolor=TEAL)
-    style.map("Primary.TButton", background=[("disabled", LINE), ("pressed", "#004e48"), ("active", "#005a53")],
-              foreground=[("disabled", MUTED), ("!disabled", PAPER)])
-    style.configure("TCombobox", padding=(8, 5), bordercolor=LINE, fieldbackground=PAPER, foreground=INK, arrowsize=13)
-    style.map("TCombobox", fieldbackground=[("readonly", PAPER)], selectbackground=[("readonly", PAPER)],
-              selectforeground=[("readonly", INK)])
-    style.configure("TEntry", padding=(8, 6), bordercolor=LINE, fieldbackground=PAPER)
-    style.configure("Treeview", rowheight=35, background=PAPER, fieldbackground=PAPER, bordercolor=LINE)
-    style.configure("Treeview.Heading", font=("Segoe UI Semibold", 11), background=BG, foreground=INK, padding=(8, 8))
-    style.map("Treeview", background=[("selected", "#d9eee9")], foreground=[("selected", INK)])
-    style.configure("TProgressbar", troughcolor="#e8eef4", background=TEAL, bordercolor=PAPER, lightcolor=TEAL, darkcolor=TEAL)
+
+def current_color(widget, value):
+    root = widget.nametowidget(".")
+    return DARK_COLORS.get(value, value) if getattr(root, "dark_mode", False) else value
+
+
+def recolor(widget, dark):
+    """Recolor hand-drawn panels and native Tk fields without rebuilding forms."""
+    colors = DARK_COLORS if dark else {value: key for key, value in DARK_COLORS.items()}
+    for key in ("background", "foreground", "highlightbackground", "highlightcolor",
+                "activebackground", "activeforeground", "insertbackground", "selectbackground", "selectforeground"):
+        try:
+            value = str(widget.cget(key)).lower()
+            if value in colors:
+                widget.configure(**{key: colors[value]})
+        except tk.TclError:
+            pass
+    if isinstance(widget, tk.Canvas):
+        for item in widget.find_withtag("theme-fill"):
+            color = widget.itemcget(item, "fill").lower()
+            if color in colors:
+                widget.itemconfigure(item, fill=colors[color])
+    for child in widget.winfo_children():
+        recolor(child, dark)
+
+
+def configure_theme(style, dark=False):
+    if style.theme_use() != "clam":
+        style.theme_use("clam")
+    colors = DARK_COLORS if dark else {}
+    paper, bg, ink, muted, line, teal, mint = (colors.get(color, color) for color in (PAPER, BG, INK, MUTED, LINE, TEAL, MINT))
+    select_bg = "#254d49" if dark else "#d9eee9"
+    pressed = "#31554f" if dark else "#d5eee8"
+    primary = "#17756b" if dark else TEAL
+    style.configure(".", font=("Segoe UI", 11), background=paper, foreground=ink, bordercolor=line,
+                    lightcolor=paper, darkcolor=paper, troughcolor=bg)
+    style.configure("TFrame", background=paper)
+    style.configure("TLabel", background=paper, foreground=ink)
+    style.configure("Muted.TLabel", foreground=muted)
+    style.configure("TNotebook", background=bg, borderwidth=0, tabmargins=(0, 3, 0, 0))
+    style.configure("TNotebook.Tab", padding=(11, 9), font=("Segoe UI Semibold", 11), borderwidth=0, background=bg, foreground=muted)
+    style.map("TNotebook.Tab", background=[("selected", paper), ("active", mint)], foreground=[("selected", teal)])
+    style.configure("TButton", padding=(12, 7), background=paper, bordercolor=line, lightcolor=paper, darkcolor=paper)
+    style.map("TButton", background=[("pressed", pressed), ("active", mint)], foreground=[("disabled", muted)])
+    style.configure("Primary.TButton", font=("Segoe UI Semibold", 11), background=primary, foreground="#ffffff", bordercolor=primary, lightcolor=primary, darkcolor=primary)
+    style.map("Primary.TButton", background=[("disabled", line), ("pressed", "#004e48"), ("active", "#005a53")],
+              foreground=[("disabled", muted), ("!disabled", "#ffffff")])
+    style.configure("TCombobox", padding=(8, 5), bordercolor=line, background=paper, fieldbackground=paper, foreground=ink, arrowcolor=ink, arrowsize=13, insertcolor=ink)
+    style.map("TCombobox", fieldbackground=[("readonly", paper)], selectbackground=[("readonly", paper)],
+              selectforeground=[("readonly", ink)])
+    style.configure("TEntry", padding=(8, 6), bordercolor=line, fieldbackground=paper, insertcolor=ink, selectbackground=select_bg)
+    style.configure("TCheckbutton", indicatorbackground=bg, indicatorforeground=teal, indicatordiameter=14)
+    style.map("TCheckbutton", background=[("active", mint)])
+    style.configure("Treeview", rowheight=35, background=paper, fieldbackground=paper, bordercolor=line)
+    style.configure("Treeview.Heading", font=("Segoe UI Semibold", 11), background=bg, foreground=ink, padding=(8, 8))
+    style.map("Treeview", background=[("selected", select_bg)], foreground=[("selected", ink)])
+    style.configure("TProgressbar", troughcolor=bg, background=teal, bordercolor=paper, lightcolor=teal, darkcolor=teal)
 
 
 def motion_enabled():

@@ -7,7 +7,7 @@ import webbrowser
 from dataclasses import dataclass
 from tkinter import ttk
 
-from ui_theme import INK, MUTED, TEAL
+from ui_theme import INK, MINT, MUTED, PAPER, TEAL, current_color, recolor
 
 
 BELEG = ("Rechnung", "Rechnung / Beleg")
@@ -131,8 +131,8 @@ class ReviewCoach:
 
         if go_to_documents:
             ttk.Button(footer, text="Zum Belegarchiv", command=open_documents).pack(side="left")
-        sources = tk.Menubutton(footer, text="Quellen", fg=TEAL, relief="flat", padx=12, takefocus=True)
-        menu = tk.Menu(sources, tearoff=False)
+        sources = tk.Menubutton(footer, text="Quellen", bg=PAPER, fg=TEAL, activebackground=MINT, activeforeground=INK, relief="flat", padx=12, takefocus=True)
+        menu = tk.Menu(sources, tearoff=False, bg=PAPER, fg=INK, activebackground=MINT, activeforeground=INK)
         for label, url in (
             ("ELSTER: Anleitung zur Anlage EÜR", f"https://www.elster.de/eportal/helpGlobal?themaGlobal=help_euer_ufa_77_{year}"),
             ("Gesetz: § 35a EStG", "https://www.gesetze-im-internet.de/estg/__35a.html"),
@@ -142,3 +142,4 @@ class ReviewCoach:
         sources.configure(menu=menu)
         sources.pack(side="left", padx=8)
         ttk.Button(footer, text="Fertig", style="Primary.TButton", command=dialog.destroy).pack(side="right")
+        recolor(dialog, current_color(parent, PAPER) != PAPER)

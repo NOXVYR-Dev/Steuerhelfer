@@ -37,6 +37,19 @@ jobs:
               throw "Broken characters in $($source.Name). Upload the original UTF-8 bytes."
             }
           }
+      - name: Check public BMF sources using Windows TLS
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          @'
+          from law_monitor import SOURCES, public_fingerprint
+
+          for key, name, url, marker in SOURCES:
+              if key in {"esth25", "ustae"}:
+                  digest, problem = public_fingerprint(url, marker)
+                  print(f"{key}: {'OK' if digest else problem}")
+          '@ | python -
       - name: Install Tesseract OCR with German language data
         shell: pwsh
         run: |
@@ -48,7 +61,7 @@ jobs:
           Invoke-WebRequest "https://github.com/tesseract-ocr/tessdata_fast/raw/refs/heads/main/deu.traineddata" -OutFile (Join-Path $tessdata "deu.traineddata")
           "TESSERACT_DIR=$tesseractDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build Windows application
-        run: pyinstaller --noconfirm --clean --onedir --windowed --name Steuerhelfer --add-data "version.txt;." --add-data "update_config.json;." --add-data "$env:TESSERACT_DIR;tesseract" --collect-all tkinterdnd2 --collect-all pypdf --collect-all pypdfium2 --collect-all pytesseract --collect-all openpyxl --collect-all docx --collect-all xlrd --collect-all odf --collect-all extract_msg main.py
+        run: pyinstaller --noconfirm --clean --onedir --windowed --name Steuerhelfer --add-data "version.txt;." --add-data "update_config.json;." --add-data "$env:TESSERACT_DIR;tesseract" --collect-all tkinterdnd2 --collect-all pypdf --collect-all pypdfium2 --collect-all pytesseract --collect-all openpyxl --collect-all docx --collect-all xlrd --collect-all odf --collect-all extract_msg --collect-all truststore main.py
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
       - name: Build installer

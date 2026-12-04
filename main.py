@@ -411,6 +411,9 @@ class App(TkinterDnD.Tk):
         self.option_add("*TCombobox*Listbox.font", "{Segoe UI} 11")
         self._build()
         self.apply_appearance()
+        self.set_fullscreen(True)
+        self.bind("<F11>", self.toggle_fullscreen)
+        self.bind("<Escape>", self.leave_fullscreen, add="+")
         self.register_drag_targets(self)
         self.refresh_all()
         self.after_idle(present_window, self)
@@ -431,11 +434,14 @@ class App(TkinterDnD.Tk):
         controls = tk.Frame(header, background=NAVY)
         controls.pack(side="right")
         tk.Label(controls, text=f"Version {CURRENT_VERSION}", bg=NAVY, fg="#c1d1e4", font=("Segoe UI", 10)).grid(
-            row=0, column=0, columnspan=2, sticky="e", pady=(0, 3))
+            row=0, column=0, columnspan=4, sticky="e", pady=(0, 3))
         self.appearance_button = ttk.Button(controls, command=self.toggle_appearance)
         self.appearance_button.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
         self.update_button = ttk.Button(controls, text="Nach Updates suchen", command=self.update_clicked)
         self.update_button.grid(row=1, column=1, sticky="nsew")
+        self.fullscreen_button = ttk.Button(controls, command=self.toggle_fullscreen)
+        self.fullscreen_button.grid(row=1, column=2, sticky="nsew", padx=(8, 0))
+        ttk.Button(controls, text="×", command=self.destroy, width=2).grid(row=1, column=3, sticky="nsew", padx=(8, 0))
         self.law_monitor = LawMonitor(self, self.conn)
         self.law_monitor.pack(fill="x")
         self.tabs = ttk.Notebook(self)
@@ -462,6 +468,19 @@ class App(TkinterDnD.Tk):
         self._build_deadlines()
         self._build_tasks()
         self.tabs.bind("<<NotebookTabChanged>>", self.refresh_workflow)
+
+    def set_fullscreen(self, on: bool):
+        self.attributes("-fullscreen", on)
+        self.fullscreen_button.configure(text="Fenster (F11)" if on else "Vollbild (F11)")
+
+    def toggle_fullscreen(self, _event=None):
+        self.set_fullscreen(not self.attributes("-fullscreen"))
+        return "break"
+
+    def leave_fullscreen(self, _event=None):
+        if self.attributes("-fullscreen"):
+            self.set_fullscreen(False)
+            return "break"
 
     def apply_appearance(self):
         configure_theme(self.style, self.dark_mode)

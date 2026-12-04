@@ -31,9 +31,9 @@ pyinstaller --noconfirm --clean --onedir --windowed --name Steuerhelfer `
   --collect-all xlrd `
   --collect-all odf `
   --collect-all extract_msg `
+  --collect-all truststore `
   main.py
 
 $SteuerhelferVersion = (Get-Content -Raw version.txt).Trim()
 iscc.exe "/DAppVersion=$SteuerhelferVersion" Steuerhelfer.iss
 Write-Host "Installer created at $Project\Output\Steuerhelfer-Setup.exe"
-

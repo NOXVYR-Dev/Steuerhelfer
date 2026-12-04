@@ -12,11 +12,12 @@ import urllib.error
 import urllib.request
 import webbrowser
 import zlib
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import lru_cache
 from html.parser import HTMLParser
 from queue import Empty, Queue
 from tkinter import ttk
+import truststore
 
 from ui_theme import MUTED, current_color, present_window
 from updater import CURRENT_VERSION
@@ -49,6 +50,7 @@ SOURCES = (
     ("ao108", "§ 108 AO · Fristen und Termine", BASE_URL + "ao_1977/__108.html", "Fristen und Termine"),
 )
 CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
+BETWEEN_SOURCES_MS = 1000
 
 
 class PublicText(HTMLParser):
@@ -77,6 +79,24 @@ class PublicText(HTMLParser):
             self.parts.append(data)
 
 
+@lru_cache(maxsize=1)
+def source_tls_context():
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def certificate_error(reason):
+    detail = str(getattr(reason, "verify_message", "") or reason).casefold()
+    if "partial_chain" in detail or "local issuer" in detail or "unable to verify" in detail:
+        return "TLS · Zertifikatskette unvollständig"
+    if "untrusted_root" in detail or "self-signed" in detail:
+        return "TLS · Zertifizierungsstelle nicht vertrauenswürdig"
+    if "not_time_valid" in detail or "expired" in detail or "not yet valid" in detail:
+        return "TLS · Zertifikat außerhalb des Gültigkeitszeitraums"
+    if "hostname" in detail or "name_mismatch" in detail:
+        return "TLS · Zertifikat passt nicht zum Servernamen"
+    return "TLS · Windows konnte das Zertifikat nicht bestätigen"
+
+
 def public_fingerprint(url, marker):
     request = urllib.request.Request(url, headers={
         "User-Agent": f"Steuerhelfer/{CURRENT_VERSION} (Quellenabgleich)",
@@ -84,7 +104,7 @@ def public_fingerprint(url, marker):
         "Accept-Language": "de-DE,de;q=0.9",
     })
     try:
-        with urllib.request.urlopen(request, timeout=12) as response:
+        with urllib.request.urlopen(request, timeout=12, context=source_tls_context()) as response:
             if response.headers.get("Content-Encoding", "").lower() == "gzip":
                 with gzip.GzipFile(fileobj=response) as decoded:
                     payload = decoded.read(3_000_001)
@@ -115,7 +135,7 @@ def public_fingerprint(url, marker):
     except OSError as error:
         reason = error.reason if isinstance(error, urllib.error.URLError) else error
         if isinstance(reason, ssl.SSLCertVerificationError):
-            return None, "TLS-Zertifikat nicht prüfbar"
+            return None, certificate_error(reason)
         if isinstance(reason, ssl.SSLError):
             return None, "TLS-Verbindung fehlgeschlagen"
         if isinstance(reason, socket.gaierror):
@@ -207,17 +227,17 @@ class LawMonitor(ttk.Frame):
         self.refresh_badge()
         if self.dialog_open():
             self.fill_source_list()
+        self.fetch_source(0)
+
+    def fetch_source(self, index):
+        source = SOURCES[index]
 
         def worker():
-            def read_source(source):
-                try:
-                    return public_fingerprint(source[2], source[3])
-                except Exception:
-                    return None, "Unerwarteter Fehler beim Lesen der Quelle"
-
-            with ThreadPoolExecutor(max_workers=5) as pool:
-                for source, result in zip(SOURCES, pool.map(read_source, SOURCES)):
-                    self.check_queue.put((source, result))
+            try:
+                result = public_fingerprint(source[2], source[3])
+            except Exception:
+                result = (None, "Unerwarteter Fehler beim Lesen der Quelle")
+            self.check_queue.put((source, result))
 
         threading.Thread(target=worker, daemon=True).start()
         self.after(80, self.next_result)
@@ -240,7 +260,7 @@ class LawMonitor(ttk.Frame):
         if len(self.active_results) == len(SOURCES):
             self.save_checks(self.active_results.values())
         else:
-            self.after(65, self.next_result)
+            self.after(BETWEEN_SOURCES_MS, self.fetch_source, len(self.active_results))
 
     def save_checks(self, results):
         old = self.entries()
@@ -300,7 +320,7 @@ class LawMonitor(ttk.Frame):
         self.progress.configure(value=completed)
         status_text = f"{completed} von {len(SOURCES)} Quellen geprüft"
         if self.running and completed < len(SOURCES):
-            status_text += f" · Warte auf: {SOURCES[completed][1]}"
+            status_text += f" · Nächste Quelle: {SOURCES[completed][1]}"
         self.progress_text.configure(text=status_text)
         self.close_button.configure(text="Im Hintergrund weiter" if self.running else "Schließen")
         self.show_attempt()

@@ -16,7 +16,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 
@@ -62,17 +62,19 @@ def connect() -> sqlite3.Connection:
         ("file_type", "TEXT NOT NULL DEFAULT ''"),
         ("classification_confidence", "TEXT NOT NULL DEFAULT 'Niedrig'"),
         ("classification_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("display_title", "TEXT NOT NULL DEFAULT ''"),
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_sha256 ON documents(sha256)")
-    old_docs = conn.execute("SELECT id,filename,category,extracted_text,classification_confidence FROM documents").fetchall()
-    for doc_id, filename, category, extracted, confidence in old_docs:
-        if confidence in {"Hoch", "Mittel", "Niedrig", "Manuell"} and category not in {"PDF", "CSV", "Tabelle", "Textdokument", "E-Mail", "Bild", "Archiv", "Textdatei", "Sonstiges", "Dokument"}:
-            continue
+    upgrade_names = conn.execute("PRAGMA user_version").fetchone()[0] < 1
+    old_docs = conn.execute("SELECT id,filename,extracted_text FROM documents WHERE classification_confidence!='Manuell' AND (? OR file_type='')", (upgrade_names,)).fetchall()
+    for doc_id, filename, extracted in old_docs:
         file_type = document_category(Path(filename))
         new_category, new_confidence, reason = classify_document(Path(filename), extracted or "")
         conn.execute("UPDATE documents SET file_type=?,category=?,classification_confidence=?,classification_reason=? WHERE id=?", (file_type, new_category, new_confidence, reason, doc_id))
+    if upgrade_names:
+        conn.execute("PRAGMA user_version=1")
     conn.commit()
     return conn
 
@@ -165,19 +167,32 @@ def extract_document_text(path: Path) -> str:
         if ext == ".pdf":
             from pypdf import PdfReader
             reader = PdfReader(str(path))
-            text = "\n".join(page.extract_text() or "" for page in reader.pages[:40])[:30000]
-            if len(text.strip()) >= 40:
-                return text
-            import pypdfium2 as pdfium
-            pdf = pdfium.PdfDocument(str(path))
             pieces = []
-            for index in range(min(len(pdf), 30)):
-                page = pdf[index]
-                pieces.append(ocr_image(page.render(scale=1.7).to_pil()))
-                page.close()
-                if sum(map(len, pieces)) > 30000:
-                    break
-            pdf.close()
+            pdf = None
+            try:
+                for index, page in enumerate(reader.pages[:40]):
+                    page_text = page.extract_text() or ""
+                    if len(page_text.strip()) < 80 and index < 30:
+                        import pypdfium2 as pdfium
+                        if pdf is None:
+                            pdf = pdfium.PdfDocument(str(path))
+                        scanned_page = pdf[index]
+                        try:
+                            bitmap = scanned_page.render(scale=2)
+                            try:
+                                scanned_text = ocr_image(bitmap.to_pil())
+                            finally:
+                                bitmap.close()
+                        finally:
+                            scanned_page.close()
+                        if len(scanned_text.strip()) > len(page_text.strip()):
+                            page_text = scanned_text
+                    pieces.append(page_text)
+                    if sum(map(len, pieces)) >= 30000:
+                        break
+            finally:
+                if pdf is not None:
+                    pdf.close()
             return "\n".join(pieces)[:30000]
         if ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp"}:
             from PIL import Image, ImageOps
@@ -248,13 +263,55 @@ def extract_document_text(path: Path) -> str:
     return ""
 
 
-def classify_document(path: Path, text: str) -> tuple[str, str, str]:
-    def plain(value: str) -> str:
-        value = unicodedata.normalize("NFKD", value.casefold())
-        return "".join(ch for ch in value if not unicodedata.combining(ch))
+DOCUMENT_TITLES = {
+    "Gewerbeanmeldung": r"\b(?:gew\s*a\s*1|gewerbe[\s-]*anmeldung)\b",
+    "Gewerbeummeldung": r"\b(?:gew\s*a\s*2|gewerbe[\s-]*ummeldung)\b",
+    "Gewerbeabmeldung": r"\b(?:gew\s*a\s*3|gewerbe[\s-]*abmeldung)\b",
+    "Einkommensteuerbescheid": r"\beinkommensteuer[\s-]*bescheid\b|\bbescheid\b[^\r\n]{0,80}\beinkommensteuer\b",
+    "Umsatzsteuerbescheid": r"\bumsatzsteuer[\s-]*bescheid\b|\bbescheid\b[^\r\n]{0,80}\bumsatzsteuer\b",
+    "Gewerbesteuerbescheid": r"\bgewerbesteuer[\s-]*bescheid\b",
+    "Fragebogen zur steuerlichen Erfassung": r"\bfragebogen\s+zur\s+steuerlichen\s+erfassung\b",
+    "Kontoauszug": r"\bkontoauszug\b",
+    "Etsy-Abrechnung": r"\betsy\b[\s\S]{0,80}\b(?:statement|abrechnung|auszahlung)\b",
+    "Twitch-Abrechnung": r"\btwitch\b[\s\S]{0,80}\b(?:payout|abrechnung|auszahlung)\b",
+    "Spreadshirt-Abrechnung": r"\bspread(?:shirt|shop)\b[\s\S]{0,80}\b(?:payout|abrechnung|auszahlung)\b",
+    "Betriebswirtschaftliche Auswertung": r"\b(?:bwa|betriebswirtschaftliche\s+auswertung)\b",
+    "Einnahmen�berschussrechnung": r"\b(?:euer|einnahmen[\s-]*(?:uberschuss|ueberschuss)[\s-]*rechnung)\b",
+    "Rechnung": r"(?m)^\s*(?:rechnung|invoice)\b|\brechnungs(?:nummer|datum)\b",
+    "Mahnung": r"(?m)^\s*(?:(?:\d\.|erste|zweite|letzte)\s+)?(?:mahnung|zahlungserinnerung)\b",
+}
 
-    filename = plain(path.name)
+BASE_CATEGORIES = {
+    "Zu pruefen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung",
+    "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges",
+}
+
+
+def plain(value: str) -> str:
+    value = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(ch for ch in value if not unicodedata.combining(ch))
+
+
+def classify_document(path: Path, text: str) -> tuple[str, str, str]:
+    filename = re.sub(r"[_-]+", " ", plain(path.stem))
     content = plain(text[:30000])
+    header = content[:3500]
+    matches = [
+        title for title, pattern in DOCUMENT_TITLES.items()
+        if re.search(pattern, header)
+    ]
+    if "Mahnung" in matches and "Rechnung" in matches:
+        matches.remove("Rechnung")
+    if len(matches) == 1:
+        return matches[0], "Hoch", "Dokumenttyp im gelesenen Text erkannt"
+    if len(matches) > 1:
+        return "Zu pruefen", "Niedrig", "Mehrere Dokumenttypen erkannt: " + ", ".join(matches)
+    filename_matches = [
+        title for title, pattern in DOCUMENT_TITLES.items()
+        if re.search(pattern, filename)
+    ]
+    if len(filename_matches) == 1:
+        return filename_matches[0], "Mittel", "Vorschlag aus Dateiname; im Dokument pr�fen"
     rules = {
         "Finanzamt / Bescheid": ("finanzamt", "steuerbescheid", "einkommensteuer", "umsatzsteuer", "gewerbesteuer", "festsetzung", "elster", "veranlagung", "verspatungszuschlag", "steuerliche identifikationsnummer"),
         "Bank / Kontoauszug": ("kontoauszug", "iban", "wertstellung", "buchungstext", "kontostand", "saldo", "sepa", "lastschrift", "gutschrift"),
@@ -279,6 +336,12 @@ def classify_document(path: Path, text: str) -> tuple[str, str, str]:
     if tied:
         return "Zu pruefen", confidence, reason + "; mehrere Kategorien passen"
     return best[1], confidence, reason
+
+
+def document_display_name(filename: str, category: str) -> str:
+    if category in {"Dokument", "Zu pruefen", "Sonstiges"}:
+        return Path(filename).stem
+    return category.replace(" / ", " - ")
 
 
 class App(TkinterDnD.Tk):
@@ -453,7 +516,7 @@ class App(TkinterDnD.Tk):
         tree_frame.pack(fill="both", expand=True)
         columns = ("category", "name", "file_type", "location", "imported", "confidence")
         self.doc_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=12)
-        for key, title, width in (("category", "Kategorie", 180), ("name", "Datei", 250), ("file_type", "Format", 75), ("location", "Ordner", 240), ("imported", "Importiert", 100), ("confidence", "Sicherheit", 100)):
+        for key, title, width in (("category", "Dokumenttitel", 235), ("name", "Originaldatei", 205), ("file_type", "Format", 75), ("location", "Ordner", 140), ("imported", "Importiert", 100), ("confidence", "Sicherheit", 85)):
             self.doc_tree.heading(key, text=title)
             self.doc_tree.column(key, width=width, anchor="w")
         yscroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.doc_tree.yview)
@@ -472,10 +535,10 @@ class App(TkinterDnD.Tk):
         ttk.Label(preview_bar, text="Kategorie:").pack(side="left")
         self.doc_reclassify_var = tk.StringVar(value="Zu pruefen")
         self.doc_reclassify = ttk.Combobox(preview_bar, textvariable=self.doc_reclassify_var, state="readonly", width=28)
-        self.doc_reclassify.configure(values=("Zu pruefen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung", "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges"))
+        self.doc_reclassify.configure(values=sorted(BASE_CATEGORIES | DOCUMENT_TITLES.keys()))
         self.doc_reclassify.pack(side="left", padx=6)
         ttk.Button(preview_bar, text="Kategorie speichern", command=self.save_document_category).pack(side="left", padx=(0, 10))
-        ttk.Label(preview_bar, text="Vorschau / Datumsangaben bitte pruefen:").pack(side="left")
+        ttk.Button(preview_bar, text="Titel �ndern", command=self.rename_document).pack(side="left")
         ttk.Button(preview_bar, text="Originaldatei oeffnen", command=self.open_document).pack(side="right")
         self.doc_text = tk.Text(self.letters, height=8, wrap="word", font=("Segoe UI", 10), relief="solid", borderwidth=1)
         self.doc_text.pack(fill="both", expand=True)
@@ -735,11 +798,12 @@ class App(TkinterDnD.Tk):
                         pass
             conn.commit()
             batch = []
+            pending_hashes = set()
             total = len(entries)
             for index, (source, group, relative) in enumerate(entries, start=1):
                 try:
                     digest = sha256_file(source)
-                    if conn.execute("SELECT 1 FROM documents WHERE sha256=? LIMIT 1", (digest,)).fetchone():
+                    if digest in pending_hashes or conn.execute("SELECT 1 FROM documents WHERE sha256=? LIMIT 1", (digest,)).fetchone():
                         duplicates += 1
                         continue
                     destination = DOCS / "Import" / group / relative
@@ -751,11 +815,13 @@ class App(TkinterDnD.Tk):
                     category, confidence, reason = classify_document(source, extracted)
                     relative_name = f"{group}/{relative.as_posix()}"
                     batch.append((source.name, str(destination), datetime.now().isoformat(timespec="seconds"), extracted, relative_name, category, digest, document_category(source), confidence, reason))
+                    pending_hashes.add(digest)
                     imported += 1
                     if len(batch) >= 20:
                         conn.executemany("INSERT OR IGNORE INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256,file_type,classification_confidence,classification_reason) VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
                         conn.commit()
                         batch.clear()
+                        pending_hashes.clear()
                 except Exception:
                     errors += 1
                 if index % 10 == 0 or index == total:
@@ -801,11 +867,11 @@ class App(TkinterDnD.Tk):
     def refresh_documents(self) -> None:
         if not hasattr(self, "doc_tree"):
             return
-        rows = self.conn.execute("SELECT id,filename,imported_at,extracted_text,relative_path,category,file_type,classification_confidence FROM documents ORDER BY category,relative_path COLLATE NOCASE").fetchall()
+        rows = self.conn.execute("SELECT id,filename,imported_at,extracted_text,relative_path,category,file_type,classification_confidence,display_title FROM documents ORDER BY category,relative_path COLLATE NOCASE").fetchall()
         categories = [row[0] for row in self.conn.execute("SELECT DISTINCT category FROM documents ORDER BY category")]
         values = ["Alle", *categories]
         self.doc_category_filter.configure(values=values)
-        self.doc_reclassify.configure(values=sorted(set(categories) | {"Zu pruefen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung", "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges"}))
+        self.doc_reclassify.configure(values=sorted(set(categories) | BASE_CATEGORIES | DOCUMENT_TITLES.keys()))
         if self.doc_category_var.get() not in values:
             self.doc_category_var.set("Alle")
         term = self.doc_search_var.get().strip().casefold()
@@ -813,16 +879,17 @@ class App(TkinterDnD.Tk):
         self.doc_tree.delete(*self.doc_tree.get_children())
         visible = 0
         for row in rows:
-            doc_id, filename, imported_at, extracted, relative, category, file_type, confidence = row
+            doc_id, filename, imported_at, extracted, relative, category, file_type, confidence, custom_title = row
+            title = custom_title or document_display_name(filename, category)
             if category_filter != "Alle" and category != category_filter:
                 continue
-            if term and term not in f"{filename} {relative} {category} {extracted}".casefold():
+            if term and term not in f"{title} {filename} {relative} {category} {extracted}".casefold():
                 continue
             folder = str(Path(relative).parent)
             if folder == ".":
                 folder = "-"
             tags = ("review",) if confidence in {"Niedrig", "Mittel"} or category == "Zu pruefen" else ()
-            self.doc_tree.insert("", "end", iid=str(doc_id), values=(category, filename, file_type or "-", folder, imported_at[:10], confidence), tags=tags)
+            self.doc_tree.insert("", "end", iid=str(doc_id), values=(title, filename, file_type or "-", folder, imported_at[:10], confidence), tags=tags)
             visible += 1
         self.doc_status.configure(text=f"{visible} angezeigt | {len(rows)} Dateien insgesamt")
         self.refresh_dashboard()
@@ -831,18 +898,35 @@ class App(TkinterDnD.Tk):
         selected = self.doc_tree.selection()
         if not selected:
             return
-        row = self.conn.execute("SELECT filename,stored_path,relative_path,category,extracted_text,file_type,classification_confidence,classification_reason FROM documents WHERE id=?", (int(selected[0]),)).fetchone()
+        row = self.conn.execute("SELECT filename,stored_path,relative_path,category,extracted_text,file_type,classification_confidence,classification_reason,display_title FROM documents WHERE id=?", (int(selected[0]),)).fetchone()
         if not row:
             return
-        filename, stored_path, relative, category, extracted, file_type, confidence, reason = row
+        filename, stored_path, relative, category, extracted, file_type, confidence, reason, custom_title = row
         self.doc_reclassify_var.set(category)
         dates = sorted(set(re.findall(r"\b(?:0?[1-9]|[12]\d|3[01])[./](?:0?[1-9]|1[0-2])[./](?:20\d{2})\b", extracted)))
-        details = f"Datei: {filename}\nFormat: {file_type}\nKategorie: {category} ({confidence})\nGrund: {reason}\nOrdner: {relative}\nPfad: {stored_path}"
+        title = custom_title or document_display_name(filename, category)
+        details = f"Titel: {title}\nOriginaldatei: {filename}\nFormat: {file_type}\nKategorie: {category} ({confidence})\nGrund: {reason}\nOrdner: {relative}\nPfad: {stored_path}"
         if dates:
             details += "\n\nErkannte Datumsangaben (bitte im Original pruefen): " + ", ".join(dates)
         preview = extracted[:16000] if extracted else "Fuer diesen Dateityp ist keine Textvorschau verfuegbar. Die Originaldatei wurde lokal abgelegt."
         self.doc_text.delete("1.0", "end")
         self.doc_text.insert("1.0", details + "\n\n--- Vorschau ---\n" + preview)
+
+    def rename_document(self) -> None:
+        selected = self.doc_tree.selection()
+        if not selected:
+            messagebox.showinfo("Dokumenttitel", "Bitte zuerst ein Dokument ausw�hlen.")
+            return
+        doc_id = selected[0]
+        title = simpledialog.askstring("Dokumenttitel", "Titel im Steuerhelfer (leer f�r automatischen Titel):", initialvalue=self.doc_tree.set(doc_id, "category"), parent=self)
+        if title is None:
+            return
+        with self.conn:
+            self.conn.execute("UPDATE documents SET display_title=? WHERE id=?", (title.strip(), int(doc_id)))
+        self.refresh_documents()
+        if self.doc_tree.exists(doc_id):
+            self.doc_tree.selection_set(doc_id)
+            self.show_document()
 
     def save_document_category(self) -> None:
         selected = self.doc_tree.selection()
@@ -855,8 +939,9 @@ class App(TkinterDnD.Tk):
         with self.conn:
             self.conn.execute("UPDATE documents SET category=?,classification_confidence='Manuell',classification_reason='Vom Benutzer geprueft oder geaendert' WHERE id=?", (category, int(selected[0])))
         self.refresh_documents()
-        self.doc_tree.selection_set(selected[0])
-        self.show_document()
+        if self.doc_tree.exists(selected[0]):
+            self.doc_tree.selection_set(selected[0])
+            self.show_document()
 
     def open_document(self) -> None:
         selected = self.doc_tree.selection()

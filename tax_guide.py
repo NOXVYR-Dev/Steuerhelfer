@@ -174,6 +174,50 @@ class TaxGuide(ttk.Frame):
             self.step = target
             self.render()
 
+    def propose_amounts(self):
+        rows = self.conn.execute(
+            """SELECT source, COUNT(*),
+                      SUM(CASE WHEN amount_cents > 0 THEN amount_cents ELSE 0 END),
+                      SUM(CASE WHEN amount_cents < 0 THEN -amount_cents ELSE 0 END)
+               FROM transactions WHERE tx_date >= ? AND tx_date < ?
+               GROUP BY source ORDER BY source COLLATE NOCASE""",
+            (self.active_year + "-01-01", str(int(self.active_year) + 1) + "-01-01"),
+        ).fetchall()
+        if not rows:
+            messagebox.showinfo("Kein Vorschlag", "F�r dieses Steuerjahr sind noch keine CSV-Buchungen erfasst. Lade sie im Reiter Buchungen.", parent=self)
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title("Vorschl�ge aus CSV-Buchungen")
+        dialog.transient(self.winfo_toplevel())
+        dialog.grab_set()
+        panel = ttk.Frame(dialog, padding=16)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="W�hle eine Importdatei. Pr�fe, ob die Betr�ge nur betriebliche Vorg�nge enthalten und vollst�ndig sind.", wraplength=670).pack(anchor="w", pady=(0, 10))
+        tree = ttk.Treeview(panel, columns=("file", "count", "income", "expense"), show="headings", selectmode="browse", height=7)
+        for key, title, width in (("file", "Importdatei", 285), ("count", "Buchungen", 90),
+                                  ("income", "Zufl�sse (EUR)", 130), ("expense", "Abfl�sse (EUR)", 130)):
+            tree.heading(key, text=title)
+            tree.column(key, width=width)
+        tree.pack(fill="both", expand=True)
+
+        def eur(cents):
+            return f"{Decimal(cents) / 100:.2f}".replace(".", ",")
+
+        for index, (source, count, income, expense) in enumerate(rows):
+            tree.insert("", "end", iid=str(index), values=(source, count, eur(income), eur(expense)))
+
+        def copy():
+            selected = tree.selection()
+            if not selected:
+                return
+            source, _, income, expense = rows[int(selected[0])]
+            self.inputs["receipts"].set(eur(income))
+            self.inputs["expenses"].set(eur(expense))
+            self.csv_origin.set("Vorschlag aus "" + source + "". Betr�ge vor dem Speichern pr�fen.")
+            dialog.destroy()
+
+        ttk.Button(panel, text="Als bearbeitbaren Vorschlag �bernehmen", command=copy).pack(anchor="e", pady=(10, 0))
+
     def render(self):
         for child in self.body.winfo_children():
             child.destroy()
@@ -189,6 +233,10 @@ class TaxGuide(ttk.Frame):
             widget = (ttk.Combobox(self.body, state="readonly", textvariable=entry, values=options, width=42)
                       if options else ttk.Entry(self.body, textvariable=entry, width=25))
             widget.pack(anchor="w")
+        if self.step == 3:
+            ttk.Button(self.body, text="Vorschl�ge aus Buchungen", command=self.propose_amounts).pack(anchor="w", pady=(12, 4))
+            self.csv_origin = tk.StringVar()
+            ttk.Label(self.body, textvariable=self.csv_origin, wraplength=760).pack(anchor="w")
         if not fields:
             frame = ttk.Frame(self.body)
             frame.pack(fill="both", expand=True, pady=8)

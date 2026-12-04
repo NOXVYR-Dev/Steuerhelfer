@@ -1,0 +1,88 @@
+"""A local dashboard for preparing, submitting and closing a tax year."""
+
+import tkinter as tk
+import webbrowser
+from tkinter import ttk
+
+from tax_guide import YEARS
+from ui_theme import BG, INK, LINE, MUTED, TEAL
+
+
+class YearWorkflow(ttk.Frame):
+    def __init__(self, parent, connection, guide, navigate):
+        super().__init__(parent, padding=(22, 16))
+        self.conn = connection
+        self.guide = guide
+        self.navigate = navigate
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS year_milestones (
+            year TEXT PRIMARY KEY, submitted INTEGER NOT NULL, notice_reviewed INTEGER NOT NULL)""")
+        self.conn.commit()
+        top = ttk.Frame(self)
+        top.pack(fill="x")
+        ttk.Label(top, text="Euer Steuerjahr", font=("Segoe UI Semibold", 21)).pack(side="left")
+        self.year = tk.StringVar(value=guide.active_year)
+        picker = ttk.Combobox(top, state="readonly", values=YEARS, textvariable=self.year, width=8)
+        picker.pack(side="right")
+        picker.bind("<<ComboboxSelected>>", self.change_year)
+        ttk.Label(top, text="Steuerjahr").pack(side="right", padx=8)
+        ttk.Label(self, text="Von den ersten Belegen bis zur Prüfung des Steuerbescheids.", style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+        self.items = ttk.Frame(self)
+        self.items.pack(fill="both", expand=True)
+        self.statuses = {}
+        for index, (key, title, action, command) in enumerate((
+            ("files", "Unterlagen sammeln", "Belegarchiv", lambda: navigate("letters")),
+            ("review", "Zahlen und Belege abgleichen", "Belegcheck", guide.open_review),
+            ("guide", "Erklärung vorbereiten", "Steuerassistent", lambda: navigate("guide")),
+            ("dates", "Voranmeldungen und Zahlungen", "Steuertermine", lambda: navigate("tax_calendar")),
+            ("close", "Erklärung abgeben und Bescheid prüfen", "Mein ELSTER", lambda: webbrowser.open("https://www.elster.de/eportal")),
+        ), 1):
+            row = tk.Frame(self.items, bg=BG, highlightbackground=LINE, highlightthickness=1, padx=10, pady=5)
+            row.pack(fill="x", pady=(0, 5))
+            tk.Label(row, text=f"{index:02d}", bg=BG, fg=TEAL, font=("Segoe UI Semibold", 11), width=3).pack(side="left")
+            ttk.Button(row, text=action, command=command, width=16).pack(side="right")
+            copy = tk.Frame(row, bg=BG)
+            copy.pack(side="left", fill="x", expand=True, padx=8)
+            tk.Label(copy, text=title, bg=BG, fg=INK, font=("Segoe UI Semibold", 10)).pack(anchor="w")
+            status = tk.Label(copy, bg=BG, fg=MUTED, font=("Segoe UI", 9))
+            status.pack(anchor="w")
+            self.statuses[key] = status
+        closing = ttk.Frame(self)
+        closing.pack(fill="x", pady=(6, 0))
+        self.submitted = tk.BooleanVar()
+        self.notice_reviewed = tk.BooleanVar()
+        ttk.Checkbutton(closing, text="Erklärung übermittelt", variable=self.submitted, command=self.save_milestones).pack(side="left")
+        ttk.Checkbutton(closing, text="Steuerbescheid abgeglichen", variable=self.notice_reviewed, command=self.save_milestones).pack(side="left", padx=14)
+        self.refresh()
+
+    def change_year(self, _event):
+        self.guide.year.set(self.year.get())
+        self.guide.change_year(None)
+        self.refresh()
+
+    def refresh(self):
+        year = self.guide.active_year
+        self.year.set(year)
+        total = self.conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        transactions = self.conn.execute("SELECT COUNT(*) FROM transactions WHERE tx_date>=? AND tx_date<?",
+                                         (year + "-01-01", str(int(year) + 1) + "-01-01")).fetchone()[0]
+        open_checks = len(self.guide.review_coach.pending(year, self.guide.checks()))
+        saved = self.conn.execute("SELECT submitted,notice_reviewed FROM year_milestones WHERE year=?", (year,)).fetchone() or (0, 0)
+        self.submitted.set(bool(saved[0]))
+        self.notice_reviewed.set(bool(saved[1]))
+        steps = ("Personen", "Gewerbe", "Umsatzsteuer", "EÜR", "ELSTER")
+        messages = {
+            "files": f"{total} Dokumente im Archiv aller Jahre",
+            "review": f"{transactions} Buchungen für {year} · {open_checks} Prüfpunkte offen",
+            "guide": f"Aktueller Schritt: {steps[self.guide.step]}",
+            "dates": "Rhythmus, Vorauszahlungen und den nächsten Plantermin prüfen",
+            "close": "Abgabe und Bescheid im Blick behalten" if not saved[0] else
+                     "Abgabe erfasst · Bescheid geprüft" if saved[1] else "Abgabe erfasst · Bescheid noch prüfen",
+        }
+        for key, message in messages.items():
+            self.statuses[key].configure(text=message)
+
+    def save_milestones(self):
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO year_milestones VALUES (?,?,?)",
+                              (self.guide.active_year, int(self.submitted.get()), int(self.notice_reviewed.get())))
+        self.refresh()

@@ -6,6 +6,7 @@ import tkinter as tk
 import webbrowser
 from decimal import Decimal
 from tkinter import messagebox, ttk
+from review_coach import ReviewCoach, build_checks
 from ui_theme import BG, INK, LINE, MINT, MUTED, PAPER, TEAL, GuideIllustration
 
 
@@ -135,9 +136,11 @@ def plan(year, answers):
 
 
 class TaxGuide(ttk.Frame):
-    def __init__(self, parent, connection):
+    def __init__(self, parent, connection, go_to_documents=None):
         super().__init__(parent, padding=(22, 14))
         self.conn = connection
+        self.review_coach = ReviewCoach(connection)
+        self.go_to_documents = go_to_documents
         self.conn.execute("CREATE TABLE IF NOT EXISTS tax_interviews (year TEXT PRIMARY KEY, answers TEXT NOT NULL, step INTEGER NOT NULL)")
         self.conn.commit()
         self.year = tk.StringVar(value=YEARS[0])
@@ -181,6 +184,7 @@ class TaxGuide(ttk.Frame):
         self.tip_title.pack(anchor="w")
         self.tip_text = tk.Label(bubble, bg=MINT, fg=INK, font=("Segoe UI", 9), wraplength=198, justify="left")
         self.tip_text.pack(anchor="w", pady=(4, 0))
+        ttk.Button(sidebar, text="Belegcheck öffnen", command=self.open_review).pack(fill="x", padx=12, pady=(8, 0))
         footer = ttk.Frame(self)
         footer.pack(fill="x", pady=(7, 0))
         self.back = ttk.Button(footer, text="Zurück", command=lambda: self.move(-1))
@@ -195,6 +199,30 @@ class TaxGuide(ttk.Frame):
         sources.configure(menu=menu)
         sources.pack(side="left", padx=8)
         self.load(self.year.get())
+
+    def checks(self):
+        answers = dict(self.answers)
+        answers.update({key: value.get() for key, value in self.inputs.items()})
+        return build_checks(self.conn, self.active_year, answers)
+
+    def open_review(self):
+        def refresh():
+            self.refresh_tip()
+            refresh_workflow = getattr(self.winfo_toplevel(), "refresh_workflow", None)
+            if refresh_workflow:
+                refresh_workflow()
+
+        self.review_coach.show(self, self.active_year, self.checks(), refresh, self.go_to_documents)
+
+    def refresh_tip(self):
+        title, tip = STEP_TIPS[self.step]
+        if self.step in (3, 4):
+            pending = self.review_coach.pending(self.active_year, self.checks())
+            if pending:
+                first = pending[0]
+                title, tip = first.title, f"{first.evidence} {len(pending)} Punkte im Belegcheck offen."
+        self.tip_title.configure(text=title)
+        self.tip_text.configure(text=tip)
 
     def load(self, year):
         self.active_year = year
@@ -356,8 +384,6 @@ class TaxGuide(ttk.Frame):
         for index, (caption, line) in enumerate(self.progress_items):
             caption.configure(fg=TEAL if index == self.step else INK if index < self.step else MUTED)
             line.configure(bg=TEAL if index == self.step else "#9dccbf" if index < self.step else LINE)
-        self.tip_title.configure(text=STEP_TIPS[self.step][0])
-        self.tip_text.configure(text=STEP_TIPS[self.step][1])
         self.illustration.transition()
         ttk.Label(self.body, text=title, font=("Segoe UI Semibold", 17)).pack(anchor="w")
         if note:
@@ -402,6 +428,7 @@ class TaxGuide(ttk.Frame):
             text.configure(state="disabled")
         self.back.configure(state="disabled" if self.step == 0 else "normal")
         self.next.configure(state="disabled" if not fields else "normal")
+        self.refresh_tip()
         register_drag = getattr(self.winfo_toplevel(), "register_drag_targets", None)
         if register_drag:
             register_drag(self.body)

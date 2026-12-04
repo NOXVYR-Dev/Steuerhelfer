@@ -31,6 +31,7 @@ from updater import CURRENT_VERSION, download_and_install, get_update
 from tax_guide import TaxGuide
 from tax_calendar import TaxCalendar
 from ui_theme import BG, NAVY, PAPER, configure_theme
+from year_workflow import YearWorkflow
 
 
 def connect() -> sqlite3.Connection:
@@ -426,7 +427,9 @@ class App(TkinterDnD.Tk):
         self.letters = ttk.Frame(self.tabs, padding=14)
         self.dates = ttk.Frame(self.tabs, padding=14)
         self.tasks = ttk.Frame(self.tabs, padding=14)
-        self.guide = TaxGuide(self.tabs, self.conn)
+        self.guide = TaxGuide(self.tabs, self.conn, go_to_documents=lambda: self.tabs.select(self.letters))
+        self.workflow = YearWorkflow(self.tabs, self.conn, self.guide, self.open_workflow_tab)
+        self.tabs.add(self.workflow, text="Jahresfahrplan")
         self.tabs.add(self.guide, text="Steuerassistent")
         self.tax_calendar = TaxCalendar(self.tabs, self.conn)
         self.tabs.add(self.tax_calendar, text="Steuertermine")
@@ -440,6 +443,19 @@ class App(TkinterDnD.Tk):
         self._build_letters()
         self._build_deadlines()
         self._build_tasks()
+        self.tabs.bind("<<NotebookTabChanged>>", self.refresh_workflow)
+
+    def open_workflow_tab(self, key):
+        if key == "tax_calendar":
+            self.tax_calendar.year.set(self.guide.active_year)
+            self.tax_calendar.load()
+        self.tabs.select(getattr(self, key))
+
+    def refresh_workflow(self, _event=None):
+        if self.tabs.select() == str(self.workflow):
+            self.workflow.refresh()
+        elif self.tabs.select() == str(self.guide):
+            self.guide.refresh_tip()
 
     def _build_tasks(self) -> None:
         ttk.Label(self.tasks, text="Was ist als Nächstes dran?", font=("Segoe UI", 18, "bold")).pack(anchor="w")

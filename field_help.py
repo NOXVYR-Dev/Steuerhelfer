@@ -2,7 +2,18 @@
 
 import tkinter as tk
 
-from ui_theme import INK, LINE, MINT, PAPER, TEAL, current_color, recolor
+from ui_theme import BG, INK, LINE, MINT, NAVY, PAPER, TEAL, current_color, motion_enabled, recolor
+
+
+def rounded_shape(canvas, x, y, width, height, radius, **style):
+    right, bottom = x + width, y + height
+    r = radius
+    return canvas.create_polygon(
+        x+r, y, right-r, y, right, y, right, y+r, right, bottom-r,
+        right, bottom, right-r, bottom, x+r, bottom, x, bottom,
+        x, bottom-r, x, y+r, x, y,
+        smooth=True, splinesteps=20, **style,
+    )
 
 
 class HelpIcon(tk.Button):
@@ -16,6 +27,7 @@ class HelpIcon(tk.Button):
         self.explanation = explanation
         self.pending = None
         self.popup = None
+        self.animation = None
         self.bind("<Enter>", self.schedule)
         self.bind("<Leave>", self.hide)
         self.bind("<FocusOut>", self.hide)
@@ -44,32 +56,72 @@ class HelpIcon(tk.Button):
         popup.withdraw()
         popup.overrideredirect(True)
         popup.transient(self.winfo_toplevel())
-        card = tk.Frame(popup, bg=PAPER, padx=13, pady=10, highlightthickness=1, highlightbackground=LINE)
-        card.pack()
-        tk.Label(card, text=self.title, font=("Segoe UI Semibold", 11), bg=PAPER, fg=TEAL,
+        cutout = "#ff00fa"
+        try:
+            popup.wm_attributes("-transparentcolor", cutout)
+        except tk.TclError:
+            cutout = current_color(self, BG)
+        popup.configure(bg=cutout)
+        canvas = tk.Canvas(popup, bg=cutout, highlightthickness=0, borderwidth=0, takefocus=False)
+        canvas.pack()
+        paper, ink, accent, tint, border = (current_color(self, color) for color in (PAPER, INK, TEAL, MINT, LINE))
+        card = tk.Frame(canvas, bg=paper)
+        heading = tk.Frame(card, bg=paper)
+        heading.pack(fill="x")
+        tk.Label(heading, text="\u24d8", font=("Segoe UI Symbol", 11), bg=tint, fg=accent, padx=4, pady=1).pack(side="left", padx=(0, 7))
+        tk.Label(heading, text=self.title, font=("Segoe UI Semibold", 11), bg=paper, fg=accent,
                  wraplength=310, justify="left").pack(anchor="w")
-        tk.Label(card, text=self.explanation, font=("Segoe UI", 11), bg=PAPER, fg=INK,
-                 wraplength=310, justify="left").pack(anchor="w", pady=(5, 0))
-        recolor(popup, current_color(self, PAPER) != PAPER)
+        tk.Label(card, text=self.explanation, font=("Segoe UI", 11), bg=paper, fg=ink,
+                 wraplength=330, justify="left").pack(anchor="w", pady=(7, 0))
         popup.update_idletasks()
-        width, height = popup.winfo_reqwidth(), popup.winfo_reqheight()
+        body_width, body_height = card.winfo_reqwidth() + 32, card.winfo_reqheight() + 26
+        width, height = body_width + 8, body_height + 18
         owner = self.winfo_toplevel()
         edge_x, edge_y = owner.winfo_rootx() + owner.winfo_width(), owner.winfo_rooty() + owner.winfo_height()
-        x = self.winfo_rootx()
-        y = self.winfo_rooty() + self.winfo_height() + 6
+        pin_x = self.winfo_rootx() + self.winfo_width() // 2
+        x = pin_x - 32
+        y = self.winfo_rooty() + self.winfo_height() + 5
         if x + width > edge_x:
             x = max(owner.winfo_rootx() + 4, edge_x - width - 8)
-        if y + height > edge_y:
-            y = self.winfo_rooty() - height - 6
-        popup.geometry(f"{x:+d}{y:+d}")
+        above = y + height > edge_y
+        if above:
+            y = self.winfo_rooty() - height - 4
+        x = max(owner.winfo_rootx() + 4, x)
+        arrow_x = min(body_width - 20, max(20, pin_x - x))
+        top = 2 if above else 12
+        canvas.configure(width=width, height=height)
+        rounded_shape(canvas, 5, top + 5, body_width, body_height, 12, fill=NAVY, outline="")
+        rounded_shape(canvas, 1, top, body_width, body_height, 12, fill=paper, outline=border)
+        edge = top + body_height if above else top
+        tip = edge + 9 if above else edge - 9
+        canvas.create_polygon(arrow_x - 7, edge, arrow_x, tip, arrow_x + 7, edge,
+                              fill=paper, outline=border)
+        canvas.create_line(arrow_x - 6, edge, arrow_x + 6, edge, fill=paper, width=2)
+        canvas.create_window(17, top + 12, anchor="nw", window=card)
         self.popup = popup
+        if motion_enabled():
+            self.animate_popup(x, y, -1 if above else 1)
+        else:
+            popup.geometry(f"{x:+d}{y:+d}")
         popup.deiconify()
         popup.lift()
+
+    def animate_popup(self, x, y, direction, frame=0):
+        self.animation = None
+        if self.popup is None:
+            return
+        distance = round(8 * (1 - frame / 8) ** 2)
+        self.popup.geometry(f"{x:+d}{y + direction * distance:+d}")
+        if frame < 8:
+            self.animation = self.after(17, self.animate_popup, x, y, direction, frame + 1)
 
     def hide(self, _event=None):
         if self.pending is not None:
             self.after_cancel(self.pending)
             self.pending = None
+        if self.animation is not None:
+            self.after_cancel(self.animation)
+            self.animation = None
         if self.popup is not None:
             popup, self.popup = self.popup, None
             if popup.winfo_exists():

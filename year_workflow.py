@@ -6,7 +6,7 @@ from tkinter import ttk
 from number_check import open_number_check
 
 from tax_guide import YEARS, has_two_people
-from ui_theme import BG, INK, LINE, MUTED, TEAL
+from ui_theme import BG, INK, LINE, MINT, MUTED, TEAL, current_color
 
 
 class YearWorkflow(ttk.Frame):
@@ -31,6 +31,7 @@ class YearWorkflow(ttk.Frame):
         self.items = ttk.Frame(self)
         self.items.pack(fill="both", expand=True)
         self.statuses = {}
+        self.markers = {}
         for index, (key, title, action, command) in enumerate((
             ("files", "Unterlagen sammeln", "Belegarchiv", lambda: navigate("letters")),
             ("review", "Zahlen und Belege abgleichen", "Belegcheck", guide.open_review),
@@ -38,10 +39,17 @@ class YearWorkflow(ttk.Frame):
             ("dates", "Voranmeldungen und Zahlungen", "Steuertermine", lambda: navigate("tax_calendar")),
             ("close", "Erklärung abgeben und Bescheid prüfen", "Mein ELSTER", lambda: webbrowser.open("https://www.elster.de/eportal")),
         ), 1):
-            row = tk.Frame(self.items, bg=BG, highlightbackground=LINE, highlightthickness=1, padx=10, pady=5)
-            row.pack(fill="x", pady=(0, 5))
-            tk.Label(row, text=f"{index:02d}", bg=BG, fg=TEAL, font=("Segoe UI Semibold", 11), width=3).pack(side="left")
-            ttk.Button(row, text=action, command=command, width=16).pack(side="right")
+            row = tk.Frame(self.items, bg=BG, highlightbackground=LINE, highlightthickness=1, padx=11, pady=7)
+            row.pack(fill="x", pady=(0, 7))
+            marker = tk.Frame(row, bg=LINE, width=4)
+            marker.pack(side="left", fill="y", padx=(0, 10))
+            self.markers[key] = marker
+            number = tk.Canvas(row, bg=BG, width=34, height=34, highlightthickness=0, takefocus=False)
+            number.pack(side="left")
+            number.create_oval(1, 1, 33, 33, fill=MINT, outline="", tags=("theme-fill",))
+            number.create_text(17, 17, text=f"{index:02d}", fill=TEAL, font=("Segoe UI Semibold", 10), tags=("theme-fill",))
+            ttk.Button(row, text=action, command=command, width=16,
+                       style="Primary.TButton" if key == "guide" else "TButton").pack(side="right")
             if key == "review":
                 ttk.Button(row, text="Zahlencheck", command=self.check_numbers).pack(side="right", padx=(0, 7))
             copy = tk.Frame(row, bg=BG)
@@ -86,8 +94,17 @@ class YearWorkflow(ttk.Frame):
             "close": "Abgabe und Bescheid im Blick behalten" if not saved[0] else
                      "Abgabe erfasst · Bescheid geprüft" if saved[1] else "Abgabe erfasst · Bescheid noch prüfen",
         }
+        colors = {
+            "files": TEAL if total else LINE,
+            "review": "#8a4b08" if open_checks else "#17633a",
+            "guide": TEAL,
+            "dates": LINE,
+            "close": "#17633a" if all(saved) else TEAL if saved[0] else LINE,
+        }
         for key, message in messages.items():
-            self.statuses[key].configure(text=message)
+            self.markers[key].configure(bg=current_color(self, colors[key]))
+            foreground = colors[key] if key in {"review", "close"} and colors[key] != LINE else MUTED
+            self.statuses[key].configure(text=message, fg=current_color(self, foreground))
 
     def save_milestones(self):
         with self.conn:

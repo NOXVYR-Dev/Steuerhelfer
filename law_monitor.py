@@ -1,17 +1,24 @@
 """Compare public tax guidance and legislation with a locally recorded snapshot."""
 
+import gzip
 import hashlib
+import http.client
 import re
+import socket
+import ssl
 import threading
 import tkinter as tk
+import urllib.error
 import urllib.request
 import webbrowser
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html.parser import HTMLParser
 from tkinter import ttk
 
 from ui_theme import MUTED, TEAL, current_color
+from updater import CURRENT_VERSION
 
 
 RULES_REVIEWED = "04.12.2026"
@@ -40,6 +47,7 @@ SOURCES = (
     ("gew25", "§ 25 GewStDV · Gewerbesteuererklärung", BASE_URL + "gewstdv_1955/__25.html", "Gewerbesteuererklärung"),
     ("ao108", "§ 108 AO · Fristen und Termine", BASE_URL + "ao_1977/__108.html", "Fristen und Termine"),
 )
+CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 
 
 class PublicText(HTMLParser):
@@ -69,10 +77,18 @@ class PublicText(HTMLParser):
 
 
 def public_fingerprint(url, marker):
-    request = urllib.request.Request(url, headers={"User-Agent": "Steuerhelfer/0.5.4 (Quellenpruefung)"})
+    request = urllib.request.Request(url, headers={
+        "User-Agent": f"Steuerhelfer/{CURRENT_VERSION} (Quellenabgleich)",
+        "Accept": "text/html, application/xhtml+xml;q=0.9",
+        "Accept-Language": "de-DE,de;q=0.9",
+    })
     try:
-        with urllib.request.urlopen(request, timeout=6) as response:
-            payload = response.read(3_000_001)
+        with urllib.request.urlopen(request, timeout=12) as response:
+            if response.headers.get("Content-Encoding", "").lower() == "gzip":
+                with gzip.GzipFile(fileobj=response) as decoded:
+                    payload = decoded.read(3_000_001)
+            else:
+                payload = response.read(3_000_001)
             if len(payload) > 3_000_000:
                 return None, "Quelle zu groß"
             parser = PublicText()
@@ -80,11 +96,38 @@ def public_fingerprint(url, marker):
             if not charset:
                 declaration = re.search(rb"charset\s*=\s*['\"]?([a-z0-9_-]+)", payload[:5000], re.IGNORECASE)
                 charset = declaration.group(1).decode("ascii") if declaration else "utf-8"
-            parser.feed(payload.decode(charset))
-    except (OSError, UnicodeError, LookupError, ValueError, AssertionError):
-        return None, "Abruf fehlgeschlagen"
+            try:
+                html = payload.decode(charset)
+            except (UnicodeError, LookupError):
+                html = payload.decode("utf-8", errors="replace")
+                if "\ufffd" in html:
+                    return None, "Zeichenkodierung unlesbar"
+            parser.feed(html)
+            parser.close()
+    except urllib.error.HTTPError as error:
+        code = error.code
+        error.close()
+        return None, {
+            403: "HTTP 403 · Zugriff abgelehnt", 404: "HTTP 404 · Seite nicht gefunden",
+            429: "HTTP 429 · später erneut prüfen", 503: "HTTP 503 · Server nicht verfügbar",
+        }.get(code, f"HTTP {code} · Serverantwort")
+    except OSError as error:
+        reason = error.reason if isinstance(error, urllib.error.URLError) else error
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            return None, "TLS-Zertifikat nicht prüfbar"
+        if isinstance(reason, ssl.SSLError):
+            return None, "TLS-Verbindung fehlgeschlagen"
+        if isinstance(reason, socket.gaierror):
+            return None, "Adresse nicht auflösbar (DNS)"
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            return None, "Zeitüberschreitung beim Abruf"
+        return None, "Netzwerkverbindung fehlgeschlagen"
+    except (EOFError, ValueError, AssertionError, http.client.HTTPException, zlib.error):
+        return None, "Seitenformat konnte nicht gelesen werden"
     text = " ".join("".join(parser.parts).split())
     position = text.casefold().find(marker.casefold())
+    if position < 0 and marker == "Auswahl der Jahresausgaben":
+        position = text.casefold().find("amtliches einkommensteuer-handbuch 2025")
     if position < 0:
         return None, "Erwarteter Text fehlt"
     text = text[position:]
@@ -110,8 +153,14 @@ class LawMonitor(ttk.Frame):
         self.summary = ttk.Label(self, style="Muted.TLabel")
         self.summary.pack(side="left")
         ttk.Button(self, text="Rechtsstand", command=self.show_sources).pack(side="right")
+        self.retry_button = ttk.Button(self, text="Erneut prüfen", command=self.start_check)
+        self.retry_button.pack(side="right", padx=(0, 7))
         self.refresh_badge()
-        self.after(750, self.start_check)
+        self.after(750, self.poll)
+
+    def poll(self):
+        self.start_check()
+        self.after(CHECK_INTERVAL_MS, self.poll)
 
     def entries(self):
         return {key: (baseline, latest, checked, error) for key, baseline, latest, checked, error
@@ -124,7 +173,7 @@ class LawMonitor(ttk.Frame):
         if self.running:
             message, color = "●  Amtliche Quellen werden geprüft …", MUTED
         elif changes:
-            message, color = f"●  {changes} Quellen geändert · Regeln abgleichen", "#8a4b08"
+            message, color = f"●  {changes} amtliche {'Quelle geändert' if changes == 1 else 'Quellen geändert'} · prüfen", "#8a4b08"
         elif errors:
             message, color = f"●  Quellenprüfung unvollständig · {errors} Abrufe offen", "#8a4b08"
         elif records:
@@ -132,6 +181,12 @@ class LawMonitor(ttk.Frame):
         else:
             message, color = "●  Amtliche Quellen noch nicht abgeglichen", MUTED
         self.summary.configure(text=message, foreground=current_color(self, color))
+        buttons = [self.retry_button]
+        if getattr(self, "source_dialog", None) is not None and self.source_dialog.winfo_exists():
+            buttons.append(self.dialog_retry_button)
+        for button in buttons:
+            button.configure(text="Prüfung läuft …" if self.running else "Erneut prüfen",
+                             state="disabled" if self.running else "normal")
 
     def start_check(self):
         if self.running:
@@ -161,24 +216,58 @@ class LawMonitor(ttk.Frame):
                 self.conn.execute("INSERT OR REPLACE INTO law_source_checks VALUES (?,?,?,?,?)",
                                   (key, baseline, latest, checked, error))
         self.running = False
+        self.last_attempt = stamp
         self.refresh_badge()
         if getattr(self, "source_dialog", None) is not None and self.source_dialog.winfo_exists():
             self.fill_source_list()
 
     def fill_source_list(self):
         records = self.entries()
+        prior_selection = self.source_tree.selection()
+        changed_rows = []
         self.source_tree.delete(*self.source_tree.get_children())
+        self.source_tree.tag_configure("changed", foreground=current_color(self, "#8a4b08"))
         for key, label, _, _ in SOURCES:
             baseline, latest, checked, error = records.get(key, ("", "", "", ""))
-            if baseline and latest != baseline:
-                status = "Änderung erkannt"
+            changed = bool(baseline and latest != baseline)
+            if changed:
+                status = "Änderung erkannt" if not error else "Änderung erkannt · Abruf offen"
+                changed_rows.append(key)
             elif error:
-                status = error
+                status = "Grund nicht gespeichert" if error == "Abruf fehlgeschlagen" else error
             elif not baseline:
                 status = "Noch nicht geprüft"
             else:
                 status = "Entspricht dem Vergleichsstand"
-            self.source_tree.insert("", "end", iid=key, values=(label, status, checked or "–"))
+            self.source_tree.insert("", "end", iid=key, values=(label, status, checked or "–"),
+                                    tags=("changed",) if changed else ())
+        if prior_selection:
+            self.source_tree.selection_set(prior_selection)
+        elif changed_rows:
+            self.source_tree.selection_set(changed_rows[0])
+            self.source_tree.see(changed_rows[0])
+        self.show_attempt()
+
+    def show_attempt(self, _event=None):
+        selected = self.source_tree.selection()
+        record = self.entries().get(selected[0]) if selected else None
+        attempt = getattr(self, "last_attempt", "")
+        when = f"Prüfung beendet um {attempt}." if attempt else ""
+        if record:
+            old, new, checked, error = record
+            if error == "Abruf fehlgeschlagen":
+                details = "Die alte Version hat den Fehlergrund nicht gespeichert. Bitte erneut prüfen."
+            elif error:
+                details = error + (f". Letzter erfolgreicher Abruf: {checked}." if checked else ".")
+                if old and new and old != new:
+                    details += " Beim letzten erfolgreichen Abruf war eine Änderung sichtbar."
+            elif old and new and old != new:
+                details = "Die Quelle weicht vom gespeicherten Stand ab. Öffne sie, um die Änderung zu prüfen."
+            else:
+                details = when or ("Zuletzt erfolgreich: " + checked if checked else "Noch nicht geprüft.")
+        else:
+            details = when or "Wähle eine Quelle für Details zum letzten Abruf."
+        self.attempt_label.configure(text=details)
 
     def show_sources(self):
         if getattr(self, "source_dialog", None) is not None and self.source_dialog.winfo_exists():
@@ -191,8 +280,12 @@ class LawMonitor(ttk.Frame):
         dialog.minsize(630, 400)
         panel = ttk.Frame(dialog, padding=16)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="Rechtsstand und Quellen", font=("Segoe UI Semibold", 18)).pack(anchor="w")
-        ttk.Label(panel, text=f"Quellenauswahl geprüft am {RULES_REVIEWED}. Der erste Abruf speichert je Quelle einen Vergleichsstand. Spätere Änderungen werden gemeldet. Die fachliche Prüfung der App-Regeln erfolgt separat.", style="Muted.TLabel", wraplength=670, justify="left").pack(anchor="w", pady=(5, 9))
+        top = ttk.Frame(panel)
+        top.pack(fill="x")
+        ttk.Label(top, text="Rechtsstand und Quellen", font=("Segoe UI Semibold", 18)).pack(side="left")
+        self.dialog_retry_button = ttk.Button(top, text="Erneut prüfen", style="Primary.TButton", command=self.start_check)
+        self.dialog_retry_button.pack(side="right")
+        ttk.Label(panel, text=f"Quellenauswahl geprüft am {RULES_REVIEWED}. Die App prüft beim Start und alle sechs Stunden, solange sie offen ist. Der erste Abruf speichert den Vergleichsstand. Änderungen an App-Regeln folgen nach fachlicher Prüfung.", style="Muted.TLabel", wraplength=670, justify="left").pack(anchor="w", pady=(5, 9))
         area = ttk.Frame(panel)
         area.pack(fill="both", expand=True)
         self.source_tree = ttk.Treeview(area, columns=("name", "state", "checked"), show="headings", selectmode="browse")
@@ -213,6 +306,9 @@ class LawMonitor(ttk.Frame):
         controls = ttk.Frame(panel)
         controls.pack(fill="x", pady=(9, 0))
         ttk.Button(controls, text="Quelle öffnen", command=open_selected).pack(side="left")
-        ttk.Button(controls, text="Jetzt prüfen", style="Primary.TButton", command=self.start_check).pack(side="right")
+        self.attempt_label = ttk.Label(controls, style="Muted.TLabel", wraplength=530, justify="left")
+        self.attempt_label.pack(side="left", padx=12)
         self.source_tree.bind("<Double-1>", lambda _event: open_selected())
+        self.source_tree.bind("<<TreeviewSelect>>", self.show_attempt)
         self.fill_source_list()
+        self.refresh_badge()

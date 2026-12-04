@@ -10,10 +10,10 @@ from tax_guide import NO_ANSWER, YES_NO, YEARS
 
 
 EASTER = {2025: date(2025, 4, 20), 2026: date(2026, 4, 5), 2027: date(2027, 3, 28)}
-VAT_CYCLES = ("Viertelj�hrlich", "Monatlich", "Keine regelm��ige Voranmeldung", NO_ANSWER)
+VAT_CYCLES = ("Vierteljährlich", "Monatlich", "Keine regelmäßige Voranmeldung", NO_ANSWER)
 FIELDS = (
     ("vat", "Umsatzsteuer-Voranmeldung laut Unterlagen", VAT_CYCLES),
-    ("extension", "Dauerfristverl�ngerung f�r das Jahr best�tigt?", YES_NO),
+    ("extension", "Dauerfristverlängerung für das Jahr bestätigt?", YES_NO),
     ("income", "Einkommensteuer-Vorauszahlungen festgesetzt?", YES_NO),
     ("trade", "Gewerbesteuer-Vorauszahlungen festgesetzt?", YES_NO),
 )
@@ -41,7 +41,7 @@ def tasks_for(year, settings):
             period = f"Q{month // 3} {year}" if cycle == VAT_CYCLES[0] else f"{month:02d}/{year}"
             due = planning_date(year, month + (2 if extension == "Ja" else 1), 10)
             tasks.append((f"vat-{cycle}-{month}", due, "USt-Voranmeldung", period,
-                          "Voranmeldung �ber Mein ELSTER �bermitteln und gegebenenfalls Zahllast ausgleichen."))
+                          "Voranmeldung über Mein ELSTER übermitteln und gegebenenfalls Zahllast ausgleichen."))
     for key, name, months, day in (
         ("income", "Einkommensteuer", (3, 6, 9, 12), 10),
         ("trade", "Gewerbesteuer", (2, 5, 8, 11), 15),
@@ -50,7 +50,7 @@ def tasks_for(year, settings):
             for quarter, month in enumerate(months, 1):
                 due = planning_date(year, month, day)
                 tasks.append((f"{key}-{quarter}", due, name, f"Q{quarter} {year}",
-                              "Betrag und Zahlungstermin im Vorauszahlungsbescheid pr�fen. Dann Zahlung oder Lastschrift kontrollieren."))
+                              "Betrag und Zahlungstermin im Vorauszahlungsbescheid prüfen. Dann Zahlung oder Lastschrift kontrollieren."))
     return sorted(tasks, key=lambda row: (row[1], row[2]))
 
 
@@ -97,16 +97,19 @@ class TaxCalendar(ttk.Frame):
         self.detail.pack(fill="x", pady=(7, 3))
         buttons = ttk.Frame(self)
         buttons.pack(fill="x")
-        ttk.Button(buttons, text="Erledigt / wieder �ffnen", command=self.toggle).pack(side="left")
-        ttk.Button(buttons, text="� 18 UStG", command=lambda: webbrowser.open("https://www.gesetze-im-internet.de/ustg_1980/__18.html")).pack(side="right")
-        ttk.Button(buttons, text="� 37 EStG", command=lambda: webbrowser.open("https://www.gesetze-im-internet.de/estg/__37.html")).pack(side="right")
-        ttk.Button(buttons, text="� 19 GewStG", command=lambda: webbrowser.open("https://www.gesetze-im-internet.de/gewstg/__19.html")).pack(side="right")
+        ttk.Button(buttons, text="Erledigt / wieder öffnen", command=self.toggle).pack(side="left")
+        ttk.Button(buttons, text="§ 18 UStG", command=lambda: webbrowser.open("https://www.gesetze-im-internet.de/ustg_1980/__18.html")).pack(side="right")
+        ttk.Button(buttons, text="§ 37 EStG", command=lambda: webbrowser.open("https://www.gesetze-im-internet.de/estg/__37.html")).pack(side="right")
+        ttk.Button(buttons, text="§ 19 GewStG", command=lambda: webbrowser.open("https://www.gesetze-im-internet.de/gewstg/__19.html")).pack(side="right")
         self.load()
 
     def load(self, _event=None):
         row = self.conn.execute("SELECT settings, done FROM tax_calendars WHERE year=?", (self.year.get(),)).fetchone()
         settings, done = (json.loads(row[0]), json.loads(row[1])) if row else ({}, [])
-        self.done = set(done)
+        old_cycle = "Viertelj\ufffdhrlich"
+        if settings.get("vat") == old_cycle:
+            settings["vat"] = VAT_CYCLES[0]
+        self.done = {key.replace(old_cycle, VAT_CYCLES[0]) for key in done}
         for key, field in self.values.items():
             field.set(settings.get(key, NO_ANSWER))
         self.refresh()
@@ -125,9 +128,9 @@ class TaxCalendar(ttk.Frame):
         self.rows = {row[0]: row for row in tasks_for(int(self.year.get()), settings)}
         today = date.today()
         self.tree.delete(*self.tree.get_children())
-        self.detail.configure(text="Plantermine ber�cksichtigen Wochenenden und bundesweite Feiertage. Pr�ft �rtliche Feiertage und abweichende Bescheide.")
+        self.detail.configure(text="Plantermine berücksichtigen Wochenenden und bundesweite Feiertage. Prüft örtliche Feiertage und abweichende Bescheide.")
         for key, due, title, period, _ in self.rows.values():
-            status = "Erledigt" if key in self.done else "Datum vorbei � pr�fen" if due < today else "Offen"
+            status = "Erledigt" if key in self.done else "Datum vorbei · prüfen" if due < today else "Offen"
             self.tree.insert("", "end", iid=key, values=(due.strftime("%d.%m.%Y"), title, period, status))
         upcoming = next((row for row in self.rows.values() if row[0] not in self.done and row[1] >= today), None)
         incomplete = [label for key, label, _ in FIELDS if settings.get(key) == NO_ANSWER
@@ -135,25 +138,24 @@ class TaxCalendar(ttk.Frame):
         lines = []
         if upcoming:
             key, due, title, period, _ = upcoming
-            lines.append(f"Als N�chstes: {title} ({period}) am {due:%d.%m.%Y}.")
+            lines.append(f"Als Nächstes: {title} ({period}) am {due:%d.%m.%Y}.")
             self.tree.selection_set(key)
             self.tree.see(key)
         elif self.rows:
-            lines.append("�ltere Termine in der Liste auf Erledigung pr�fen.")
+            lines.append("Ältere Termine in der Liste auf Erledigung prüfen.")
         if incomplete:
-            lines.append("Offene Angaben oben anhand eurer Bescheide und ELSTER-Unterlagen erg�nzen.")
+            lines.append("Offene Angaben oben anhand eurer Bescheide und ELSTER-Unterlagen ergänzen.")
         if not lines:
-            lines.append("F�r die gew�hlten Angaben sind hier keine regelm��igen Termine eingetragen.")
+            lines.append("Für die gewählten Angaben sind hier keine regelmäßigen Termine eingetragen.")
         self.notice.configure(text=" ".join(lines))
 
     def show_task(self, _event=None):
         selected = self.tree.selection()
         if selected and selected[0] in self.rows:
-            self.detail.configure(text=self.rows[selected[0]][4] + " Plantermin mit Original und �rtlichen Feiertagen abgleichen.")
+            self.detail.configure(text=self.rows[selected[0]][4] + " Plantermin mit Original und örtlichen Feiertagen abgleichen.")
 
     def toggle(self):
         selected = self.tree.selection()
         if selected:
             self.done.symmetric_difference_update(selected)
             self.save_choice()
-

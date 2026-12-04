@@ -27,6 +27,16 @@ jobs:
           $settings | ConvertTo-Json | Set-Content update_config.json -Encoding utf8
       - name: Install build dependencies
         run: python -m pip install -r requirements.txt pyinstaller
+      - name: Check source encoding
+        shell: pwsh
+        run: |
+          $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
+          foreach ($source in Get-ChildItem -File -Filter '*.py') {
+            $content = [System.IO.File]::ReadAllText($source.FullName, $strictUtf8)
+            if ($content.Contains([char]0xfffd)) {
+              throw "Broken characters in $($source.Name). Upload the original UTF-8 bytes."
+            }
+          }
       - name: Install Tesseract OCR with German language data
         shell: pwsh
         run: |
@@ -50,4 +60,3 @@ jobs:
           name: Steuerhelfer ${{ github.ref_name }}
           generate_release_notes: true
           files: Output/Steuerhelfer-Setup.exe
-

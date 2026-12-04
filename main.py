@@ -30,6 +30,7 @@ DB = DATA / "steuerhelfer.sqlite3"
 from updater import CURRENT_VERSION, download_and_install, get_update
 from tax_guide import TaxGuide
 from tax_calendar import TaxCalendar
+from ui_theme import BG, NAVY, PAPER, configure_theme
 
 
 def connect() -> sqlite3.Connection:
@@ -70,14 +71,20 @@ def connect() -> sqlite3.Connection:
         if name not in columns:
             conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_sha256 ON documents(sha256)")
-    upgrade_names = conn.execute("PRAGMA user_version").fetchone()[0] < 1
+    schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
+    upgrade_names = schema_version < 1
     old_docs = conn.execute("SELECT id,filename,extracted_text FROM documents WHERE classification_confidence!='Manuell' AND (? OR file_type='')", (upgrade_names,)).fetchall()
     for doc_id, filename, extracted in old_docs:
         file_type = document_category(Path(filename))
         new_category, new_confidence, reason = classify_document(Path(filename), extracted or "")
         conn.execute("UPDATE documents SET file_type=?,category=?,classification_confidence=?,classification_reason=? WHERE id=?", (file_type, new_category, new_confidence, reason, doc_id))
-    if upgrade_names:
-        conn.execute("PRAGMA user_version=1")
+    if schema_version < 2:
+        conn.execute("UPDATE documents SET category=? WHERE category='Zu pruefen'", ("Zu prüfen",))
+        for category in BASE_CATEGORIES | DOCUMENT_TITLES.keys():
+            damaged = re.sub(r"[^\x00-\x7f]", "\ufffd", category)
+            if damaged != category:
+                conn.execute("UPDATE documents SET category=? WHERE category=?", (category, damaged))
+        conn.execute("PRAGMA user_version=2")
     conn.commit()
     return conn
 
@@ -268,7 +275,7 @@ def extract_document_text(path: Path) -> str:
             finally:
                 message.close()
     except Exception as exc:
-        return f"Datei abgelegt; Textvorschau nicht verfuegbar: {exc}"
+        return f"Datei abgelegt; Textvorschau nicht verfügbar: {exc}"
     return ""
 
 
@@ -285,13 +292,13 @@ DOCUMENT_TITLES = {
     "Twitch-Abrechnung": r"\btwitch\b[\s\S]{0,80}\b(?:payout|abrechnung|auszahlung)\b",
     "Spreadshirt-Abrechnung": r"\bspread(?:shirt|shop)\b[\s\S]{0,80}\b(?:payout|abrechnung|auszahlung)\b",
     "Betriebswirtschaftliche Auswertung": r"\b(?:bwa|betriebswirtschaftliche\s+auswertung)\b",
-    "Einnahmen�berschussrechnung": r"\b(?:euer|einnahmen[\s-]*(?:uberschuss|ueberschuss)[\s-]*rechnung)\b",
+    "Einnahmenüberschussrechnung": r"\b(?:euer|einnahmen[\s-]*(?:uberschuss|ueberschuss)[\s-]*rechnung)\b",
     "Rechnung": r"(?m)^\s*(?:rechnung|invoice)\b|\brechnungs(?:nummer|datum)\b",
     "Mahnung": r"(?m)^\s*(?:(?:\d\.|erste|zweite|letzte)\s+)?(?:mahnung|zahlungserinnerung)\b",
 }
 
 BASE_CATEGORIES = {
-    "Zu pruefen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung",
+    "Zu prüfen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung",
     "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges",
 }
 
@@ -314,13 +321,13 @@ def classify_document(path: Path, text: str) -> tuple[str, str, str]:
     if len(matches) == 1:
         return matches[0], "Hoch", "Dokumenttyp im gelesenen Text erkannt"
     if len(matches) > 1:
-        return "Zu pruefen", "Niedrig", "Mehrere Dokumenttypen erkannt: " + ", ".join(matches)
+        return "Zu prüfen", "Niedrig", "Mehrere Dokumenttypen erkannt: " + ", ".join(matches)
     filename_matches = [
         title for title, pattern in DOCUMENT_TITLES.items()
         if re.search(pattern, filename)
     ]
     if len(filename_matches) == 1:
-        return filename_matches[0], "Mittel", "Vorschlag aus Dateiname; im Dokument pr�fen"
+        return filename_matches[0], "Mittel", "Vorschlag aus Dateiname; im Dokument prüfen"
     rules = {
         "Finanzamt / Bescheid": ("finanzamt", "steuerbescheid", "einkommensteuer", "umsatzsteuer", "gewerbesteuer", "festsetzung", "elster", "veranlagung", "verspatungszuschlag", "steuerliche identifikationsnummer"),
         "Bank / Kontoauszug": ("kontoauszug", "iban", "wertstellung", "buchungstext", "kontostand", "saldo", "sepa", "lastschrift", "gutschrift"),
@@ -337,36 +344,36 @@ def classify_document(path: Path, text: str) -> tuple[str, str, str]:
             scores.append((score, category, found))
     scores.sort(reverse=True)
     if not scores or scores[0][0] < 2:
-        return "Zu pruefen", "Niedrig", "Keine eindeutigen Schlagwoerter erkannt"
+        return "Zu prüfen", "Niedrig", "Keine eindeutigen Schlagwörter erkannt"
     best = scores[0]
     tied = len(scores) > 1 and scores[1][0] == best[0]
     confidence = "Niedrig" if tied else "Hoch" if best[0] >= 5 else "Mittel"
     reason = "Erkannt: " + ", ".join(best[2][:4])
     if tied:
-        return "Zu pruefen", confidence, reason + "; mehrere Kategorien passen"
+        return "Zu prüfen", confidence, reason + "; mehrere Kategorien passen"
     return best[1], confidence, reason
 
 
 def document_display_name(filename: str, category: str) -> str:
-    if category in {"Dokument", "Zu pruefen", "Sonstiges"}:
+    if category in {"Dokument", "Zu prüfen", "Sonstiges"}:
         return Path(filename).stem
-    return category.replace(" / ", " - ")
+    return category.replace(" / ", " – ")
 
 
 def document_next_step(category: str) -> str:
-    if category == "Zu pruefen":
-        return "Vorschau mit dem Original vergleichen und die passende Kategorie ausw�hlen."
+    if category == "Zu prüfen":
+        return "Vorschau mit dem Original vergleichen und die passende Kategorie auswählen."
     if category.startswith("Gewerbe") and category.endswith(("anmeldung", "ummeldung", "abmeldung")):
-        return "T�tigkeit, Betriebsanschrift und Datum im Original kontrollieren und das Schreiben bei den Gewerbeunterlagen ablegen."
+        return "Tätigkeit, Betriebsanschrift und Datum im Original kontrollieren und das Schreiben bei den Gewerbeunterlagen ablegen."
     if category.endswith("bescheid") or category in {"Finanzamt / Bescheid", "Fragebogen zur steuerlichen Erfassung", "Mahnung"}:
-        return "Im Original pr�fen, ob eine Antwort, Zahlung oder ein Nachweis verlangt wird. Best�tigte Termine unter Fristen eintragen."
+        return "Im Original prüfen, ob eine Antwort, Zahlung oder ein Nachweis verlangt wird. Bestätigte Termine unter Fristen eintragen."
     if category in {"Kontoauszug", "Bank / Kontoauszug"}:
-        return "Zeitraum auf L�cken pr�fen. F�r die Buchungsliste bei Bedarf den CSV-Export des Kontos im Reiter Buchungen laden."
+        return "Zeitraum auf Lücken prüfen. Für die Buchungsliste bei Bedarf den CSV-Export des Kontos im Reiter Buchungen laden."
     if category.endswith("-Abrechnung") or category == "Plattformabrechnung":
-        return "Verk�ufe, Geb�hren, Erstattungen und Auszahlungen mit dem Konto abgleichen. Eine Auszahlung kann mehrere Vorg�nge zusammenfassen."
+        return "Verkäufe, Gebühren, Erstattungen und Auszahlungen mit dem Konto abgleichen. Eine Auszahlung kann mehrere Vorgänge zusammenfassen."
     if category in {"Rechnung", "Rechnung / Beleg"}:
-        return "Betrag, Zahlung und gesch�ftlichen Bezug pr�fen und den passenden Kontoumsatz suchen."
-    return "Vorschau und Original vergleichen. Pr�fen, zu welchem Jahr und Vorgang das Dokument geh�rt."
+        return "Betrag, Zahlung und geschäftlichen Bezug prüfen und den passenden Kontoumsatz suchen."
+    return "Vorschau und Original vergleichen. Prüfen, zu welchem Jahr und Vorgang das Dokument gehört."
 
 
 def possible_deadline_lines(text: str) -> list[str]:
@@ -382,7 +389,7 @@ class App(TkinterDnD.Tk):
         super().__init__()
         self.title("Steuerhelfer - Windows-App")
         self.geometry("1050x690")
-        self.minsize(850, 560)
+        self.minsize(850, 640)
         self.conn = connect()
         APP_HOME.mkdir(parents=True, exist_ok=True)
         summary_path = DATA / "drive_summary.json"
@@ -390,31 +397,28 @@ class App(TkinterDnD.Tk):
         if not summary_path.exists() and seed_summary.exists():
             shutil.copy2(seed_summary, summary_path)
         self.style = ttk.Style(self)
-        try:
-            self.style.theme_use("clam")
-        except tk.TclError:
-            pass
-        self.configure(background="#eef2f6")
-        self.style.configure("TNotebook", background="#eef2f6", borderwidth=0)
-        self.style.configure("TNotebook.Tab", padding=(15, 8), font=("Segoe UI", 10, "bold"))
-        self.style.map("TNotebook.Tab", background=[("selected", "#ffffff")], foreground=[("selected", "#163a5a")])
-        self.style.configure("Treeview", rowheight=27, font=("Segoe UI", 9), background="#ffffff", fieldbackground="#ffffff")
-        self.style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#e8edf3", foreground="#26384a", padding=(7, 7))
-        self.style.configure("TButton", padding=(10, 6), font=("Segoe UI", 9))
+        configure_theme(self.style)
+        self.configure(background=BG)
         self._build()
         self.register_drag_targets(self)
         self.refresh_all()
         self.after(2500, lambda: self.check_for_updates(manual=False))
 
     def _build(self) -> None:
-        header = tk.Frame(self, background="#163a5a", padx=18, pady=12)
+        header = tk.Frame(self, background=NAVY, padx=22, pady=12)
         header.pack(fill="x")
-        brand = tk.Frame(header, background="#163a5a")
+        mark = tk.Canvas(header, width=40, height=40, background=NAVY, highlightthickness=0)
+        mark.pack(side="left", padx=(0, 12))
+        mark.create_oval(2, 2, 38, 38, fill="#66dbc7", outline="")
+        mark.create_rectangle(13, 10, 27, 30, outline=NAVY, width=2)
+        mark.create_line(16, 20, 19, 23, 24, 17, fill=NAVY, width=2)
+        brand = tk.Frame(header, background=NAVY)
         brand.pack(side="left")
-        tk.Label(brand, text="Steuerhelfer", font=("Segoe UI", 20, "bold"), bg="#163a5a", fg="#ffffff").pack(anchor="w")
-        tk.Label(brand, text="Unterlagen sortiert. Fristen im Blick. Lokal auf deinem PC.", font=("Segoe UI", 9), bg="#163a5a", fg="#d7e5f1").pack(anchor="w", pady=(1, 0))
+        tk.Label(brand, text="Steuerhelfer", font=("Segoe UI Semibold", 21), bg=NAVY, fg=PAPER).pack(anchor="w")
+        tk.Label(brand, text="Unterlagen, Buchungen und Steuertermine", font=("Segoe UI", 9), bg=NAVY, fg="#c1d1e4").pack(anchor="w")
         self.update_button = ttk.Button(header, text="Nach Updates suchen", command=lambda: self.check_for_updates(manual=True))
         self.update_button.pack(side="right", padx=2)
+        tk.Label(header, text=f"Version {CURRENT_VERSION}", bg=NAVY, fg="#c1d1e4", font=("Segoe UI", 9)).pack(side="right", padx=14)
         self.tabs = ttk.Notebook(self)
         self.tabs.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.overview = ttk.Frame(self.tabs, padding=18)
@@ -426,11 +430,11 @@ class App(TkinterDnD.Tk):
         self.tabs.add(self.guide, text="Steuerassistent")
         self.tax_calendar = TaxCalendar(self.tabs, self.conn)
         self.tabs.add(self.tax_calendar, text="Steuertermine")
-        self.tabs.add(self.overview, text="Ueberblick")
+        self.tabs.add(self.overview, text="Überblick")
         self.tabs.add(self.bookings, text="Buchungen")
         self.tabs.add(self.letters, text="Schreiben")
         self.tabs.add(self.dates, text="Fristen")
-        self.tabs.add(self.tasks, text="N�chste Schritte")
+        self.tabs.add(self.tasks, text="Nächste Schritte")
         self._build_overview()
         self._build_bookings()
         self._build_letters()
@@ -438,12 +442,12 @@ class App(TkinterDnD.Tk):
         self._build_tasks()
 
     def _build_tasks(self) -> None:
-        ttk.Label(self.tasks, text="Was ist als N�chstes dran?", font=("Segoe UI", 18, "bold")).pack(anchor="w")
-        ttk.Label(self.tasks, text="Bestandscheck anhand deiner Importe. Pr�fe Zeitr�ume und Vollst�ndigkeit am Original.").pack(anchor="w", pady=(5, 12))
+        ttk.Label(self.tasks, text="Was ist als Nächstes dran?", font=("Segoe UI", 18, "bold")).pack(anchor="w")
+        ttk.Label(self.tasks, text="Bestandscheck anhand deiner Importe. Prüfe Zeiträume und Vollständigkeit am Original.").pack(anchor="w", pady=(5, 12))
         frame = ttk.Frame(self.tasks)
         frame.pack(fill="both", expand=True)
         self.task_list = ttk.Treeview(frame, columns=("area", "status", "step"), show="headings", selectmode="none")
-        for column, heading, width in (("area", "Bereich", 185), ("status", "Im Steuerhelfer", 230), ("step", "N�chster Schritt", 570)):
+        for column, heading, width in (("area", "Bereich", 185), ("status", "Im Steuerhelfer", 230), ("step", "Nächster Schritt", 570)):
             self.task_list.heading(column, text=heading)
             self.task_list.column(column, width=width)
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=self.task_list.yview)
@@ -461,21 +465,21 @@ class App(TkinterDnD.Tk):
         categories = dict(self.conn.execute("SELECT category, COUNT(*) FROM documents GROUP BY category"))
         documents = sum(categories.values())
         transactions = self.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
-        review = self.conn.execute("SELECT COUNT(*) FROM documents WHERE classification_confidence IN ('Mittel','Niedrig') OR category='Zu pruefen'").fetchone()[0]
+        review = self.conn.execute("SELECT COUNT(*) FROM documents WHERE classification_confidence IN ('Mittel','Niedrig') OR category='Zu prüfen'").fetchone()[0]
         deadlines = self.conn.execute("SELECT COUNT(*) FROM deadlines WHERE status='Offen'").fetchone()[0]
         groups = (
-            ("Gewerbeunterlagen", ("Gewerbeanmeldung", "Gewerbeummeldung", "Gewerbeabmeldung"), "Falls vorhanden, Gewerbemeldung erg�nzen und T�tigkeit sowie Beginn pr�fen."),
-            ("Kontoausz�ge", ("Kontoauszug", "Bank / Kontoauszug"), "Kontoausz�ge des gew�nschten Jahres sammeln und auf L�cken pr�fen."),
-            ("Plattformen", ("Etsy-Abrechnung", "Twitch-Abrechnung", "Spreadshirt-Abrechnung", "Plattformabrechnung"), "F�r genutzte Plattformen Abrechnungen sammeln und Auszahlungen abgleichen."),
+            ("Gewerbeunterlagen", ("Gewerbeanmeldung", "Gewerbeummeldung", "Gewerbeabmeldung"), "Falls vorhanden, Gewerbemeldung ergänzen und Tätigkeit sowie Beginn prüfen."),
+            ("Kontoauszüge", ("Kontoauszug", "Bank / Kontoauszug"), "Kontoauszüge des gewünschten Jahres sammeln und auf Lücken prüfen."),
+            ("Plattformen", ("Etsy-Abrechnung", "Twitch-Abrechnung", "Spreadshirt-Abrechnung", "Plattformabrechnung"), "Für genutzte Plattformen Abrechnungen sammeln und Auszahlungen abgleichen."),
             ("Rechnungen und Belege", ("Rechnung", "Rechnung / Beleg"), "Belege sammeln und mit den Zahlungen abgleichen."),
-            ("Finanzamt", ("Finanzamt / Bescheid", "Einkommensteuerbescheid", "Umsatzsteuerbescheid", "Gewerbesteuerbescheid", "Fragebogen zur steuerlichen Erfassung"), "Falls vorhanden, Schreiben auf verlangte Antworten und Termine pr�fen."),
+            ("Finanzamt", ("Finanzamt / Bescheid", "Einkommensteuerbescheid", "Umsatzsteuerbescheid", "Gewerbesteuerbescheid", "Fragebogen zur steuerlichen Erfassung"), "Falls vorhanden, Schreiben auf verlangte Antworten und Termine prüfen."),
         )
         self.task_list.delete(*self.task_list.get_children())
         for title, kinds, step in groups:
             count = sum(categories.get(kind, 0) for kind in kinds)
             self.task_list.insert("", "end", values=(title, f"{count} erkannt" if count else "Noch nichts erkannt", step))
-        self.task_list.insert("", "end", values=("CSV-Buchungen", f"{transactions} Buchungen", "Bank-CSV laden und die Spalten f�r Datum, Text und Betrag pr�fen."))
-        self.task_list.insert("", "end", values=("Dokumenttypen pr�fen", f"{review} von {documents} Unterlagen", "Markierte Zeilen unter Schreiben �ffnen und die Kategorie best�tigen."))
+        self.task_list.insert("", "end", values=("CSV-Buchungen", f"{transactions} Buchungen", "Bank-CSV laden und die Spalten für Datum, Text und Betrag prüfen."))
+        self.task_list.insert("", "end", values=("Dokumenttypen prüfen", f"{review} von {documents} Unterlagen", "Markierte Zeilen unter Schreiben öffnen und die Kategorie bestätigen."))
         self.task_list.insert("", "end", values=("Fristen", f"{deadlines} offen", "Termine erst nach Abgleich mit dem Original unter Fristen eintragen."))
 
     def register_drag_targets(self, widget) -> None:
@@ -523,10 +527,10 @@ class App(TkinterDnD.Tk):
         if not entries:
             messagebox.showinfo("Import", "Keine passenden Dateien gefunden.")
             return
-        if not messagebox.askyesno("Dateiimport", f"{len(entries)} Dateien aus {label} lokal uebernehmen und einordnen?"):
+        if not messagebox.askyesno("Dateiimport", f"{len(entries)} Dateien aus {label} lokal übernehmen und einordnen?"):
             return
         self.folder_button.configure(state="disabled")
-        self.drop_hint.configure(text=f"Import laeuft: 0 von {len(entries)} Dateien ...")
+        self.drop_hint.configure(text=f"Import läuft: 0 von {len(entries)} Dateien ...")
         threading.Thread(target=self._import_folder_worker, args=(entries,), daemon=True).start()
 
     def _build_overview(self) -> None:
@@ -536,7 +540,7 @@ class App(TkinterDnD.Tk):
         self.dashboard_cards.pack(fill="x", pady=(0, 8))
         quick = ttk.Frame(self.overview)
         quick.pack(fill="x", pady=(0, 10))
-        ttk.Button(quick, text="Zu pruefende Belege ansehen", command=lambda: self.tabs.select(self.letters)).pack(side="left")
+        ttk.Button(quick, text="Zu prüfende Belege ansehen", command=lambda: self.tabs.select(self.letters)).pack(side="left")
         ttk.Button(quick, text="Fristen ansehen", command=lambda: self.tabs.select(self.dates)).pack(side="left", padx=8)
         ttk.Button(quick, text="Drive-Auswertung laden", command=self.import_drive_summary).pack(side="right")
         ttk.Label(self.overview, text="Drive-Auswertung", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(4, 6))
@@ -575,10 +579,10 @@ class App(TkinterDnD.Tk):
         self.drop_hint.pack(fill="x", pady=(0, 10))
         bar = ttk.Frame(self.letters)
         bar.pack(fill="x", pady=(0, 10))
-        self.folder_button = ttk.Button(bar, text="Gewerbe-Ordner importieren", command=self.import_folder)
+        self.folder_button = ttk.Button(bar, text="Gewerbeordner importieren", command=self.import_folder)
         self.folder_button.pack(side="left")
-        ttk.Button(bar, text="Datei hinzufuegen", command=self.import_document).pack(side="left", padx=8)
-        ttk.Label(bar, text="Alles wird lokal kopiert; Originale bleiben unveraendert.").pack(side="right")
+        ttk.Button(bar, text="Datei hinzufügen", command=self.import_document).pack(side="left", padx=8)
+        ttk.Label(bar, text="Alles wird lokal kopiert; Originale bleiben unverändert.").pack(side="right")
 
         filters = ttk.Frame(self.letters)
         filters.pack(fill="x", pady=(0, 8))
@@ -614,13 +618,13 @@ class App(TkinterDnD.Tk):
         preview_bar = ttk.Frame(self.letters)
         preview_bar.pack(fill="x", pady=(3, 5))
         ttk.Label(preview_bar, text="Kategorie:").pack(side="left")
-        self.doc_reclassify_var = tk.StringVar(value="Zu pruefen")
+        self.doc_reclassify_var = tk.StringVar(value="Zu prüfen")
         self.doc_reclassify = ttk.Combobox(preview_bar, textvariable=self.doc_reclassify_var, state="readonly", width=28)
         self.doc_reclassify.configure(values=sorted(BASE_CATEGORIES | DOCUMENT_TITLES.keys()))
         self.doc_reclassify.pack(side="left", padx=6)
         ttk.Button(preview_bar, text="Kategorie speichern", command=self.save_document_category).pack(side="left", padx=(0, 10))
-        ttk.Button(preview_bar, text="Titel �ndern", command=self.rename_document).pack(side="left")
-        ttk.Button(preview_bar, text="Originaldatei oeffnen", command=self.open_document).pack(side="right")
+        ttk.Button(preview_bar, text="Titel ändern", command=self.rename_document).pack(side="left")
+        ttk.Button(preview_bar, text="Originaldatei öffnen", command=self.open_document).pack(side="right")
         self.doc_text = tk.Text(self.letters, height=8, wrap="word", font=("Segoe UI", 10), relief="solid", borderwidth=1)
         self.doc_text.pack(fill="both", expand=True)
         self.doc_tree.bind("<<TreeviewSelect>>", self.show_document)
@@ -629,10 +633,10 @@ class App(TkinterDnD.Tk):
     def _build_deadlines(self) -> None:
         bar = ttk.Frame(self.dates)
         bar.pack(fill="x", pady=(0, 10))
-        ttk.Button(bar, text="Frist hinzufuegen", command=self.add_deadline).pack(side="left")
+        ttk.Button(bar, text="Frist hinzufügen", command=self.add_deadline).pack(side="left")
         ttk.Button(bar, text="Als erledigt markieren", command=self.complete_deadline).pack(side="left", padx=8)
         self.deadline_tree = ttk.Treeview(self.dates, columns=("due", "title", "status", "note"), show="headings")
-        for key, title, width in (("due", "Faellig am", 125), ("title", "Aufgabe", 280), ("status", "Status", 130), ("note", "Notiz / Herkunft", 420)):
+        for key, title, width in (("due", "Fällig am", 125), ("title", "Aufgabe", 280), ("status", "Status", 130), ("note", "Notiz / Herkunft", 420)):
             self.deadline_tree.heading(key, text=title)
             self.deadline_tree.column(key, width=width, anchor="w")
         self.deadline_tree.pack(fill="both", expand=True)
@@ -652,14 +656,14 @@ class App(TkinterDnD.Tk):
         for child in self.dashboard_cards.winfo_children():
             child.destroy()
         document_count = self.conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-        review_count = self.conn.execute("SELECT COUNT(*) FROM documents WHERE classification_confidence IN ('Niedrig','Mittel') OR category='Zu pruefen'").fetchone()[0]
+        review_count = self.conn.execute("SELECT COUNT(*) FROM documents WHERE classification_confidence IN ('Niedrig','Mittel') OR category='Zu prüfen'").fetchone()[0]
         open_deadlines = self.conn.execute("SELECT COUNT(*) FROM deadlines WHERE status='Offen'").fetchone()[0]
         overdue = self.conn.execute("SELECT COUNT(*) FROM deadlines WHERE status='Offen' AND due_date<?", (date.today().isoformat(),)).fetchone()[0]
         income, expense = self.conn.execute("SELECT COALESCE(SUM(CASE WHEN amount_cents>0 THEN amount_cents ELSE 0 END),0), COALESCE(SUM(CASE WHEN amount_cents<0 THEN -amount_cents ELSE 0 END),0) FROM transactions").fetchone()
         items = (
             ("Belege", str(document_count), "lokal archiviert", "#eaf2ff"),
-            ("Noch pruefen", str(review_count), "Kategorie unsicher", "#fff0d6" if review_count else "#e9f7ef"),
-            ("Offene Fristen", str(open_deadlines), f"{overdue} ueberfaellig" if overdue else "keine ueberfaellig", "#fde8e7" if overdue else "#e9f7ef"),
+            ("Noch prüfen", str(review_count), "Kategorie unsicher", "#fff0d6" if review_count else "#e9f7ef"),
+            ("Offene Fristen", str(open_deadlines), f"{overdue} überfällig" if overdue else "keine überfällig", "#fde8e7" if overdue else "#e9f7ef"),
             ("CSV-Buchungen", str(self.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]), f"Einnahmen {display_money(income)} | Ausgaben {display_money(expense)}", "#e9f7ef"),
         )
         for index, (title, value, detail, color) in enumerate(items):
@@ -671,7 +675,7 @@ class App(TkinterDnD.Tk):
             self.dashboard_cards.columnconfigure(index, weight=1, uniform="dashboard")
 
     def import_drive_summary(self) -> None:
-        source = filedialog.askopenfilename(title="Drive-Zusammenfassung auswaehlen", filetypes=(("JSON-Dateien", "*.json"),))
+        source = filedialog.askopenfilename(title="Drive-Zusammenfassung auswählen", filetypes=(("JSON-Dateien", "*.json"),))
         if not source:
             return
         try:
@@ -708,7 +712,7 @@ class App(TkinterDnD.Tk):
                 value = f"Gewinn: {profit}"
                 detail = f"Einnahmen {revenue} | Ausgaben {expenses} | ESt-Erstattung {self.money_text(info.get('income_tax_refund'))}"
             else:
-                value = f"Vorlaeufiges Ergebnis: {profit}"
+                value = f"Vorläufiges Ergebnis: {profit}"
                 detail = f"BWA: Einnahmen {revenue} | Ausgaben {expenses}"
             cards.append((year, value, detail))
         for i, (year, value, detail) in enumerate(cards):
@@ -752,13 +756,13 @@ class App(TkinterDnD.Tk):
         self.update_button.configure(state="normal", text="Nach Updates suchen")
         if error:
             if manual:
-                messagebox.showerror("Update-Pruefung", f"Die Updates konnten nicht abgerufen werden.\n\n{error}")
+                messagebox.showerror("Updateprüfung", f"Die Updates konnten nicht abgerufen werden.\n\n{error}")
             return
         if not update:
             if manual:
-                messagebox.showinfo("Update-Pruefung", f"Du verwendest Version {CURRENT_VERSION}. Es ist kein neueres Update verfuegbar.")
+                messagebox.showinfo("Updateprüfung", f"Du verwendest Version {CURRENT_VERSION}. Es ist kein neueres Update verfügbar.")
             return
-        if not messagebox.askyesno("Update verfuegbar", f"Version {update['version']} ist verfuegbar. Jetzt herunterladen und installieren?"):
+        if not messagebox.askyesno("Update verfügbar", f"Version {update['version']} ist verfügbar. Jetzt herunterladen und installieren?"):
             return
         self.update_button.configure(state="disabled", text="Update wird geladen...")
         def install_worker() -> None:
@@ -773,7 +777,7 @@ class App(TkinterDnD.Tk):
         messagebox.showerror("Update fehlgeschlagen", error)
 
     def import_csv(self) -> None:
-        file = filedialog.askopenfilename(title="CSV auswaehlen", filetypes=(("CSV-Dateien", "*.csv"), ("Alle Dateien", "*.*")))
+        file = filedialog.askopenfilename(title="CSV auswählen", filetypes=(("CSV-Dateien", "*.csv"), ("Alle Dateien", "*.*")))
         if not file:
             return
         try:
@@ -826,7 +830,7 @@ class App(TkinterDnD.Tk):
                         imported += cur.rowcount
                 dialog.destroy()
                 self.refresh_transactions()
-                messagebox.showinfo("Import abgeschlossen", f"{imported} Buchungen uebernommen; {skipped} Zeilen uebersprungen oder bereits vorhanden.")
+                messagebox.showinfo("Import abgeschlossen", f"{imported} Buchungen übernommen; {skipped} Zeilen übersprungen oder bereits vorhanden.")
             except Exception as exc:
                 messagebox.showerror("CSV-Import", str(exc), parent=dialog)
         ttk.Button(dialog, text="Importieren", command=commit).grid(row=4, column=1, sticky="e", padx=14, pady=14)
@@ -858,7 +862,7 @@ class App(TkinterDnD.Tk):
             messagebox.showerror("Export fehlgeschlagen", str(exc))
 
     def import_folder(self) -> None:
-        selected = filedialog.askdirectory(title="Gewerbe-Ordner auswaehlen")
+        selected = filedialog.askdirectory(title="Gewerbe-Ordner auswählen")
         if not selected:
             return
         self.start_import_paths([Path(selected)], Path(selected).name)
@@ -904,7 +908,7 @@ class App(TkinterDnD.Tk):
                 except Exception:
                     errors += 1
                 if index % 10 == 0 or index == total:
-                    self.after(0, lambda done=index: self.drop_hint.configure(text=f"Import laeuft: {done} von {total} Dateien verarbeitet ..."))
+                    self.after(0, lambda done=index: self.drop_hint.configure(text=f"Import läuft: {done} von {total} Dateien verarbeitet ..."))
             if batch:
                 conn.executemany("INSERT OR IGNORE INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256,file_type,classification_confidence,classification_reason) VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
                 conn.commit()
@@ -916,11 +920,11 @@ class App(TkinterDnD.Tk):
         self.folder_button.configure(state="normal")
         self.refresh_documents()
         self.drop_hint.configure(text="Dateien hierher ziehen und ablegen: PDF, CSV, Bilder, Tabellen, Schreiben und mehr")
-        self.doc_status.configure(text=f"{imported} neu importiert | {duplicates} Dubletten uebersprungen | {errors} Fehler")
+        self.doc_status.configure(text=f"{imported} neu importiert | {duplicates} Dubletten übersprungen | {errors} Fehler")
         messagebox.showinfo("Ordnerimport abgeschlossen", f"Neu importiert: {imported}\nBereits vorhanden: {duplicates}\nFehler: {errors}\n\nDie Dateien liegen lokal im Benutzerprofil.")
 
     def import_document(self) -> None:
-        file = filedialog.askopenfilename(title="Dateien auswaehlen", filetypes=(("Unterlagen", "*.pdf *.txt *.csv *.xlsx *.docx *.eml *.png *.jpg *.jpeg"), ("Alle Dateien", "*.*")))
+        file = filedialog.askopenfilename(title="Dateien auswählen", filetypes=(("Unterlagen", "*.pdf *.txt *.csv *.xlsx *.docx *.eml *.png *.jpg *.jpeg"), ("Alle Dateien", "*.*")))
         if not file:
             return
         source = Path(file)
@@ -939,7 +943,7 @@ class App(TkinterDnD.Tk):
             with self.conn:
                 self.conn.execute("INSERT INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256,file_type,classification_confidence,classification_reason) VALUES(?,?,?,?,?,?,?,?,?,?)", (source.name, str(dest), datetime.now().isoformat(timespec="seconds"), extracted, source.name, category, digest, document_category(source), confidence, reason))
             self.refresh_documents()
-            messagebox.showinfo("Import abgeschlossen", "Die Datei wurde lokal abgelegt. Bitte pruefe erkannte Datumsangaben selbst.")
+            messagebox.showinfo("Import abgeschlossen", "Die Datei wurde lokal abgelegt. Bitte prüfe erkannte Datumsangaben selbst.")
         except (OSError, sqlite3.Error) as exc:
             messagebox.showerror("Import fehlgeschlagen", str(exc))
 
@@ -967,7 +971,7 @@ class App(TkinterDnD.Tk):
             folder = str(Path(relative).parent)
             if folder == ".":
                 folder = "-"
-            tags = ("review",) if confidence in {"Niedrig", "Mittel"} or category == "Zu pruefen" else ()
+            tags = ("review",) if confidence in {"Niedrig", "Mittel"} or category == "Zu prüfen" else ()
             self.doc_tree.insert("", "end", iid=str(doc_id), values=(title, filename, file_type or "-", folder, imported_at[:10], confidence), tags=tags)
             visible += 1
         self.doc_status.configure(text=f"{visible} angezeigt | {len(rows)} Dateien insgesamt")
@@ -985,23 +989,23 @@ class App(TkinterDnD.Tk):
         dates = sorted(set(re.findall(r"\b(?:0?[1-9]|[12]\d|3[01])[./](?:0?[1-9]|1[0-2])[./](?:20\d{2})\b", extracted)))
         title = custom_title or document_display_name(filename, category)
         details = f"Titel: {title}\nOriginaldatei: {filename}\nFormat: {file_type}\nKategorie: {category} ({confidence})\nGrund: {reason}\nOrdner: {relative}\nPfad: {stored_path}"
-        details += "\n\nN�chster Schritt: " + document_next_step(category)
+        details += "\n\nNächster Schritt: " + document_next_step(category)
         deadline_lines = possible_deadline_lines(extracted)
         if deadline_lines:
-            details += "\n\nM�gliche Friststellen (im Original pr�fen):\n" + "\n".join(deadline_lines)
+            details += "\n\nMögliche Friststellen (im Original prüfen):\n" + "\n".join(deadline_lines)
         if dates:
-            details += "\n\nErkannte Datumsangaben (bitte im Original pruefen): " + ", ".join(dates)
-        preview = extracted[:16000] if extracted else "Fuer diesen Dateityp ist keine Textvorschau verfuegbar. Die Originaldatei wurde lokal abgelegt."
+            details += "\n\nErkannte Datumsangaben (bitte im Original prüfen): " + ", ".join(dates)
+        preview = extracted[:16000] if extracted else "Für diesen Dateityp ist keine Textvorschau verfügbar. Die Originaldatei wurde lokal abgelegt."
         self.doc_text.delete("1.0", "end")
         self.doc_text.insert("1.0", details + "\n\n--- Vorschau ---\n" + preview)
 
     def rename_document(self) -> None:
         selected = self.doc_tree.selection()
         if not selected:
-            messagebox.showinfo("Dokumenttitel", "Bitte zuerst ein Dokument ausw�hlen.")
+            messagebox.showinfo("Dokumenttitel", "Bitte zuerst ein Dokument auswählen.")
             return
         doc_id = selected[0]
-        title = simpledialog.askstring("Dokumenttitel", "Titel im Steuerhelfer (leer f�r automatischen Titel):", initialvalue=self.doc_tree.set(doc_id, "category"), parent=self)
+        title = simpledialog.askstring("Dokumenttitel", "Titel im Steuerhelfer (leer für automatischen Titel):", initialvalue=self.doc_tree.set(doc_id, "category"), parent=self)
         if title is None:
             return
         with self.conn:
@@ -1014,13 +1018,13 @@ class App(TkinterDnD.Tk):
     def save_document_category(self) -> None:
         selected = self.doc_tree.selection()
         if not selected:
-            messagebox.showinfo("Kategorie", "Bitte zuerst eine Datei auswaehlen.")
+            messagebox.showinfo("Kategorie", "Bitte zuerst eine Datei auswählen.")
             return
         category = self.doc_reclassify_var.get()
         if not category:
             return
         with self.conn:
-            self.conn.execute("UPDATE documents SET category=?,classification_confidence='Manuell',classification_reason='Vom Benutzer geprueft oder geaendert' WHERE id=?", (category, int(selected[0])))
+            self.conn.execute("UPDATE documents SET category=?,classification_confidence='Manuell',classification_reason='Vom Benutzer geprüft oder geändert' WHERE id=?", (category, int(selected[0])))
         self.refresh_documents()
         if self.doc_tree.exists(selected[0]):
             self.doc_tree.selection_set(selected[0])
@@ -1029,7 +1033,7 @@ class App(TkinterDnD.Tk):
     def open_document(self) -> None:
         selected = self.doc_tree.selection()
         if not selected:
-            messagebox.showinfo("Originaldatei", "Bitte zuerst eine Datei auswaehlen.")
+            messagebox.showinfo("Originaldatei", "Bitte zuerst eine Datei auswählen.")
             return
         row = self.conn.execute("SELECT stored_path FROM documents WHERE id=?", (int(selected[0]),)).fetchone()
         if not row or not Path(row[0]).is_file():
@@ -1054,7 +1058,7 @@ class App(TkinterDnD.Tk):
         dialog.transient(self)
         dialog.grab_set()
         fields = {}
-        for idx, (key, label, default) in enumerate((("title", "Aufgabe", ""), ("due", "Faellig am (TT.MM.JJJJ)", ""), ("note", "Notiz / Herkunft", ""))):
+        for idx, (key, label, default) in enumerate((("title", "Aufgabe", ""), ("due", "Fällig am (TT.MM.JJJJ)", ""), ("note", "Notiz / Herkunft", ""))):
             ttk.Label(dialog, text=label).grid(row=idx, column=0, sticky="w", padx=12, pady=6)
             var = tk.StringVar(value=default)
             ttk.Entry(dialog, textvariable=var, width=48).grid(row=idx, column=1, padx=12, pady=6)
@@ -1075,7 +1079,7 @@ class App(TkinterDnD.Tk):
     def complete_deadline(self) -> None:
         selected = self.deadline_tree.selection()
         if not selected:
-            messagebox.showinfo("Fristen", "Bitte zuerst eine Frist auswaehlen.")
+            messagebox.showinfo("Fristen", "Bitte zuerst eine Frist auswählen.")
             return
         with self.conn:
             self.conn.execute("UPDATE deadlines SET status='Erledigt' WHERE id=?", (int(selected[0]),))
@@ -1084,7 +1088,6 @@ class App(TkinterDnD.Tk):
 
 if __name__ == "__main__":
     App().mainloop()
-
 
 
 

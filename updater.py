@@ -55,7 +55,7 @@ def get_update() -> dict | None:
 
 
 def download_and_install(download_url: str, app_window) -> Path:
-    """Download the official setup asset and launch Inno Setup in quiet mode."""
+    """Download the official setup, wait for the app to close, then reopen it."""
     parsed = urlparse(download_url)
     if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
         raise RuntimeError("The installer URL is not a trusted GitHub release URL.")
@@ -69,7 +69,21 @@ def download_and_install(download_url: str, app_window) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     installer = target_dir / "Steuerhelfer-Setup.exe"
     installer.write_bytes(payload)
-    subprocess.Popen([str(installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"], close_fds=True)
+    installed_app = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / APP_NAME / "Steuerhelfer.exe"
+    handoff = target_dir / "install-and-restart.ps1"
+    def ps_quote(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+    script = f'''$ErrorActionPreference = "Stop"
+$processId = {os.getpid()}
+$installer = {ps_quote(str(installer))}
+$app = {ps_quote(str(installed_app))}
+try {{ Wait-Process -Id $processId -ErrorAction SilentlyContinue }} catch {{ }}
+$setup = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -Wait -PassThru
+if ($setup.ExitCode -eq 0 -and (Test-Path -LiteralPath $app)) {{ Start-Process -FilePath $app }}
+'''
+    handoff.write_text(script, encoding="utf-8-sig")
+    powershell = os.environ.get("SystemRoot", r"C:\Windows") + r"\System32\WindowsPowerShell\v1.0\powershell.exe"
+    subprocess.Popen([powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(handoff)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
     app_window.after(1200, app_window.destroy)
     return installer
 

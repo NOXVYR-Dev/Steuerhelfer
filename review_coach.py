@@ -10,7 +10,7 @@ from tkinter import ttk
 from ui_theme import INK, MINT, MUTED, PAPER, TEAL, current_color, recolor
 
 
-BELEG = ("Rechnung", "Rechnung / Beleg")
+BELEG = ("Rechnung", "Rechnung / Beleg", "Kassenbeleg")
 PLATFORM = ("Etsy-Abrechnung", "Twitch-Abrechnung", "Spreadshirt-Abrechnung", "Plattformabrechnung")
 
 
@@ -37,7 +37,7 @@ def build_checks(conn, year, answers):
     ).fetchall()
     docs = conn.execute(
         """SELECT id, filename, display_title, category FROM documents
-           WHERE trashed_at IS NULL AND category IN (?,?,?,?,?,?) ORDER BY id""", (*BELEG, *PLATFORM),
+           WHERE trashed_at IS NULL AND category IN (?,?,?,?,?,?,?) ORDER BY id""", (*BELEG, *PLATFORM),
     ).fetchall()
     year_token = re.compile(r"(?<!\d)" + re.escape(year) + r"(?!\d)")
     receipts_in_archive = [row for row in docs if row[3] in BELEG]

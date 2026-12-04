@@ -3,6 +3,7 @@
 import tkinter as tk
 import webbrowser
 from tkinter import ttk
+from bookings_report import open_bookings_report
 from number_check import open_number_check
 
 from tax_guide import YEARS, has_two_people
@@ -52,6 +53,8 @@ class YearWorkflow(ttk.Frame):
                        style="Primary.TButton" if key == "guide" else "TButton").pack(side="right")
             if key == "review":
                 ttk.Button(row, text="Zahlencheck", command=self.check_numbers).pack(side="right", padx=(0, 7))
+            if key == "close":
+                ttk.Button(row, text="Übersicht drucken", command=self.print_report).pack(side="right", padx=(0, 7))
             copy = tk.Frame(row, bg=BG)
             copy.pack(side="left", fill="x", expand=True, padx=8)
             tk.Label(copy, text=title, bg=BG, fg=INK, font=("Segoe UI Semibold", 11)).pack(anchor="w")
@@ -68,6 +71,9 @@ class YearWorkflow(ttk.Frame):
 
     def check_numbers(self):
         open_number_check(self, self.conn, self.guide.active_year, self.guide.answers)
+
+    def print_report(self):
+        open_bookings_report(self, self.conn, self.guide.active_year)
 
     def change_year(self, _event):
         self.guide.year.set(self.year.get())

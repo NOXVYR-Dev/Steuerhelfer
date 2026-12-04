@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+from itertools import islice
 import json
 import os
 import re
@@ -28,6 +29,7 @@ DOCS = DATA / "documents"
 DB = DATA / "steuerhelfer.sqlite3"
 
 from updater import CURRENT_VERSION, download_and_install, get_update
+from bookings_report import open_bookings_report
 from field_help import HelpIcon
 from law_monitor import LawMonitor
 from tax_guide import TaxGuide
@@ -45,6 +47,19 @@ def connect() -> sqlite3.Connection:
             id INTEGER PRIMARY KEY, tx_date TEXT NOT NULL, description TEXT NOT NULL,
             amount_cents INTEGER NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL,
             UNIQUE(tx_date, description, amount_cents, source)
+        );
+        CREATE TABLE IF NOT EXISTS csv_originals (
+            digest TEXT PRIMARY KEY, payload BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS csv_imports (
+            id INTEGER PRIMARY KEY, filename TEXT NOT NULL, digest TEXT NOT NULL REFERENCES csv_originals(digest),
+            imported_at TEXT NOT NULL, mapping TEXT NOT NULL,
+            skipped INTEGER NOT NULL DEFAULT 0, duplicates INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS transaction_provenance (
+            transaction_id INTEGER PRIMARY KEY REFERENCES transactions(id),
+            import_id INTEGER NOT NULL REFERENCES csv_imports(id),
+            line_number INTEGER NOT NULL, link_kind TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS documents (
             id INTEGER PRIMARY KEY, filename TEXT NOT NULL, stored_path TEXT NOT NULL,
@@ -79,7 +94,7 @@ def connect() -> sqlite3.Connection:
             conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_sha256 ON documents(sha256)")
     schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
-    upgrade_names = schema_version < 1
+    upgrade_names = schema_version < 3
     old_docs = conn.execute("SELECT id,filename,extracted_text FROM documents WHERE classification_confidence!='Manuell' AND (? OR file_type='')", (upgrade_names,)).fetchall()
     for doc_id, filename, extracted in old_docs:
         file_type = document_category(Path(filename))
@@ -91,17 +106,28 @@ def connect() -> sqlite3.Connection:
             damaged = re.sub(r"[^\x00-\x7f]", "\ufffd", category)
             if damaged != category:
                 conn.execute("UPDATE documents SET category=? WHERE category=?", (category, damaged))
-        conn.execute("PRAGMA user_version=2")
+    if schema_version < 3:
+        conn.execute("PRAGMA user_version=3")
     conn.commit()
     return conn
 
 
 def parse_amount(value: str) -> int:
-    value = re.sub(r"[^0-9,.-]", "", value.strip())
-    if "," in value:
+    value = re.sub(r"\s+|EUR|€", "", value.strip(), flags=re.IGNORECASE).replace("−", "-")
+    negative = value.startswith("-") or value.endswith("-") or (value.startswith("(") and value.endswith(")"))
+    if negative:
+        value = value[1:-1] if value.startswith("(") else value.removeprefix("-") if value.startswith("-") else value[:-1]
+    else:
+        value = value.removeprefix("+")
+    if re.fullmatch(r"(?:\d{1,3}(?:\.\d{3})+|\d+),\d{1,2}", value):
         value = value.replace(".", "").replace(",", ".")
-    amount = Decimal(value)
-    return int((amount * 100).quantize(Decimal("1")))
+    elif re.fullmatch(r"\d{1,3}(?:,\d{3})+\.\d{1,2}", value):
+        value = value.replace(",", "")
+    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+", value):
+        value = value.replace(".", "")
+    elif not re.fullmatch(r"\d+(?:\.\d{1,2})?", value):
+        raise ValueError("Eurobetrag nicht eindeutig.")
+    return int(Decimal(value) * 100) * (-1 if negative else 1)
 
 
 def display_money(cents: int) -> str:
@@ -302,11 +328,15 @@ DOCUMENT_TITLES = {
     "Einnahmenüberschussrechnung": r"\b(?:euer|einnahmen[\s-]*(?:uberschuss|ueberschuss)[\s-]*rechnung)\b",
     "Rechnung": r"(?m)^\s*(?:rechnung|invoice)\b|\brechnungs(?:nummer|datum)\b",
     "Mahnung": r"(?m)^\s*(?:(?:\d\.|erste|zweite|letzte)\s+)?(?:mahnung|zahlungserinnerung)\b",
+    "Kassenbeleg": r"(?m)^\s*(?:kassenbeleg|kassenbon|quittung)\b|\b(?:tse[- ]signatur|kassen[- ]id)\b",
+    "Lohnsteuerbescheinigung": r"\b(?:elektronische[nr]?\s+)?lohnsteuerbescheinigung\b",
+    "Spendenbescheinigung": r"\b(?:spendenbescheinigung|zuwendungsbestatigung)\b",
+    "Gutschrift": r"(?m)^\s*(?:gutschrift|credit\s+note)\s*(?:nr\.?|[0-9:#]|$)",
 }
 
 BASE_CATEGORIES = {
     "Zu prüfen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung",
-    "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges",
+    "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges", "Buchungstabelle",
 }
 
 
@@ -315,15 +345,62 @@ def plain(value: str) -> str:
     return "".join(ch for ch in value if not unicodedata.combining(ch))
 
 
+COLUMN_ALIASES = {
+    "date": {"datum", "buchungstag", "buchungsdatum", "buchung", "date", "booking date", "transaction date", "datum buchung"},
+    "description": {"buchungstext", "verwendungszweck", "beschreibung", "empfanger", "text", "description", "title", "details", "vorgang"},
+    "amount": {"betrag", "umsatz", "amount", "betrag eur", "amount eur", "umsatz eur", "buchungsbetrag", "bruttobetrag"},
+}
+
+
+def column_names(row):
+    return [re.sub(r"[^a-z0-9]+", " ", plain(value)).strip() for value in row]
+
+
+def suggested_columns(row):
+    names = column_names(row)
+    return [[index for index, name in enumerate(names) if name in aliases]
+            for aliases in COLUMN_ALIASES.values()]
+
+
+def csv_document_kind(text, filename):
+    """Recognize CSV families from headings, avoiding matches in booking text."""
+    for delimiter in (";", ",", "\t"):
+        try:
+            headings = list(islice(csv.reader(io.StringIO(text[:8000]), delimiter=delimiter), 12))
+        except csv.Error:
+            continue
+        for header in headings:
+            names = set(column_names(header))
+            if len(names) < 3:
+                continue
+            if {"date", "type", "amount", "net"} <= names and names & {"fees taxes", "fees and taxes", "tax details"}:
+                return "Etsy-Abrechnung", "Hoch", "CSV-Spalten für Transaktionen, Gebühren und Nettobetrag erkannt"
+            for platform, category in (("twitch", "Twitch-Abrechnung"), ("spreadshirt", "Spreadshirt-Abrechnung"),
+                                       ("spreadshop", "Spreadshirt-Abrechnung"), ("etsy", "Etsy-Abrechnung")):
+                if platform in filename.split() and names & {"payout", "payout amount", "auszahlung", "net", "netto", "fees"}:
+                    return category, "Mittel", "Plattform im Dateinamen und Abrechnungsspalten erkannt"
+            date_cols, description_cols, amount_cols = suggested_columns(header)
+            bank_fields = {"buchungstag", "buchungsdatum", "valuta", "wertstellung", "iban", "verwendungszweck", "kontostand", "buchungstext"}
+            if date_cols and amount_cols and names & bank_fields and (description_cols or len(names & bank_fields) >= 2):
+                return "Kontoauszug", "Hoch", "Banktypische Spalten für Datum, Betrag und Buchung erkannt"
+            if date_cols and description_cols and amount_cols:
+                return "Buchungstabelle", "Mittel", "CSV enthält Datum, Text und Betrag; Herkunft oder Typ bitte prüfen"
+    return None
+
+
 def classify_document(path: Path, text: str) -> tuple[str, str, str]:
     filename = re.sub(r"[_-]+", " ", plain(path.stem))
     content = plain(text[:30000])
+    if path.suffix.casefold() == ".csv":
+        from_headers = csv_document_kind(text, filename)
+        if from_headers:
+            return from_headers
     header = content[:3500]
     matches = [
         title for title, pattern in DOCUMENT_TITLES.items()
         if re.search(pattern, header)
     ]
-    if "Mahnung" in matches and "Rechnung" in matches:
+    if "Rechnung" in matches and any(kind in matches for kind in ("Mahnung", "Kassenbeleg", "Gutschrift")):
         matches.remove("Rechnung")
     if len(matches) == 1:
         return matches[0], "Hoch", "Dokumenttyp im gelesenen Text erkannt"
@@ -334,7 +411,7 @@ def classify_document(path: Path, text: str) -> tuple[str, str, str]:
         if re.search(pattern, filename)
     ]
     if len(filename_matches) == 1:
-        return filename_matches[0], "Mittel", "Vorschlag aus Dateiname; im Dokument prüfen"
+        return filename_matches[0], "Mittel", "Vorschlag aus dem Dateinamen; bitte im Dokument prüfen"
     rules = {
         "Finanzamt / Bescheid": ("finanzamt", "steuerbescheid", "einkommensteuer", "umsatzsteuer", "gewerbesteuer", "festsetzung", "elster", "veranlagung", "verspatungszuschlag", "steuerliche identifikationsnummer"),
         "Bank / Kontoauszug": ("kontoauszug", "iban", "wertstellung", "buchungstext", "kontostand", "saldo", "sepa", "lastschrift", "gutschrift"),
@@ -354,7 +431,7 @@ def classify_document(path: Path, text: str) -> tuple[str, str, str]:
         return "Zu prüfen", "Niedrig", "Keine eindeutigen Schlagwörter erkannt"
     best = scores[0]
     tied = len(scores) > 1 and scores[1][0] == best[0]
-    confidence = "Niedrig" if tied else "Hoch" if best[0] >= 5 else "Mittel"
+    confidence = "Niedrig" if tied else "Mittel"
     reason = "Erkannt: " + ", ".join(best[2][:4])
     if tied:
         return "Zu prüfen", confidence, reason + "; mehrere Kategorien passen"
@@ -374,11 +451,11 @@ def document_next_step(category: str) -> str:
         return "Tätigkeit, Betriebsanschrift und Datum im Original kontrollieren und das Schreiben bei den Gewerbeunterlagen ablegen."
     if category.endswith("bescheid") or category in {"Finanzamt / Bescheid", "Fragebogen zur steuerlichen Erfassung", "Mahnung"}:
         return "Im Original prüfen, ob eine Antwort, Zahlung oder ein Nachweis verlangt wird. Bestätigte Termine unter Fristen eintragen."
-    if category in {"Kontoauszug", "Bank / Kontoauszug"}:
+    if category in {"Kontoauszug", "Bank / Kontoauszug", "Buchungstabelle"}:
         return "Zeitraum auf Lücken prüfen. Für die Buchungsliste bei Bedarf den CSV-Export des Kontos im Reiter Buchungen laden."
     if category.endswith("-Abrechnung") or category == "Plattformabrechnung":
         return "Verkäufe, Gebühren, Erstattungen und Auszahlungen mit dem Konto abgleichen. Eine Auszahlung kann mehrere Vorgänge zusammenfassen."
-    if category in {"Rechnung", "Rechnung / Beleg"}:
+    if category in {"Rechnung", "Rechnung / Beleg", "Kassenbeleg", "Gutschrift"}:
         return "Betrag, Zahlung und geschäftlichen Bezug prüfen und den passenden Kontoumsatz suchen."
     return "Vorschau und Original vergleichen. Prüfen, zu welchem Jahr und Vorgang das Dokument gehört."
 
@@ -631,7 +708,7 @@ class App(TkinterDnD.Tk):
         ttk.Button(bar, text="CSV importieren", command=self.import_csv).pack(side="left")
         ttk.Button(bar, text="Aktualisieren", command=self.refresh_transactions).pack(side="left", padx=8)
         ttk.Button(bar, text="Buchungen exportieren", command=self.export_transactions).pack(side="left")
-        ttk.Label(bar, text="CSV-Datei: Kontoauszug oder Plattformexport").pack(side="right")
+        ttk.Button(bar, text="Übersicht drucken", command=lambda: open_bookings_report(self, self.conn, self.guide.active_year)).pack(side="right")
         cols = ("date", "description", "amount", "source")
         self.tx_tree = ttk.Treeview(self.bookings, columns=cols, show="headings")
         for key, title, width in (("date", "Datum", 115), ("description", "Buchungstext", 500), ("amount", "Betrag", 130), ("source", "Importdatei", 220)):
@@ -703,6 +780,8 @@ class App(TkinterDnD.Tk):
         self.doc_reclassify.pack(side="left", padx=6)
         ttk.Button(preview_bar, text="Kategorie speichern", command=self.save_document_category).pack(side="left", padx=(0, 10))
         ttk.Button(preview_bar, text="Titel ändern", command=self.rename_document).pack(side="left")
+        self.archive_csv_button = ttk.Button(preview_bar, text="CSV in Buchungen übernehmen", command=self.import_archived_csv, state="disabled")
+        self.archive_csv_button.pack(side="left", padx=6)
         ttk.Button(preview_bar, text="Originaldatei öffnen", command=self.open_document).pack(side="right")
         self.doc_text = tk.Text(self.letters, height=8, wrap="word", font=("Segoe UI", 11), relief="solid", borderwidth=1,
                                 bg=PAPER, fg=INK, insertbackground=INK)
@@ -892,8 +971,17 @@ class App(TkinterDnD.Tk):
         self.paint_update_button()
         messagebox.showerror("Update fehlgeschlagen", error)
 
-    def import_csv(self) -> None:
-        file = filedialog.askopenfilename(title="CSV auswählen", filetypes=(("CSV-Dateien", "*.csv"), ("Alle Dateien", "*.*")))
+    def import_archived_csv(self):
+        selected = self.doc_tree.selection()
+        if not selected:
+            return
+        record = self.conn.execute("SELECT filename,stored_path FROM documents WHERE id=? AND trashed_at IS NULL AND file_type='CSV'",
+                                   (int(selected[0]),)).fetchone()
+        if record:
+            self.import_csv(Path(record[1]), record[0])
+
+    def import_csv(self, archived_file=None, original_name=None) -> None:
+        file = archived_file or filedialog.askopenfilename(title="CSV auswählen", filetypes=(("CSV-Dateien", "*.csv"), ("Alle Dateien", "*.*")))
         if not file:
             return
         try:
@@ -903,22 +991,35 @@ class App(TkinterDnD.Tk):
                 dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t,")
             except csv.Error:
                 dialect = csv.excel
-            rows = list(csv.reader(io.StringIO(text, newline=""), dialect))
-            rows = [r for r in rows if any(cell.strip() for cell in r)]
+            reader = csv.reader(io.StringIO(text, newline=""), dialect)
+            rows = []
+            while True:
+                first_line = reader.line_num + 1
+                row = next(reader, None)
+                if row is None:
+                    break
+                if any(cell.strip() for cell in row):
+                    rows.append((first_line, row))
             if len(rows) < 2:
-                raise ValueError("Die CSV enthaelt keine Datenzeilen.")
-            self.map_csv(Path(file), rows)
+                raise ValueError("Die CSV enthält keine Datenzeilen.")
+            for index, (_, heading) in enumerate(rows[:12]):
+                if all(suggested_columns(heading)) and index < len(rows) - 1:
+                    rows = rows[index:]
+                    break
+            self.map_csv(Path(original_name or file), rows, raw)
         except (OSError, UnicodeDecodeError, csv.Error, ValueError) as exc:
             messagebox.showerror("CSV-Import", str(exc))
 
-    def map_csv(self, path: Path, rows: list[list[str]]) -> None:
-        headers = rows[0]
+    def map_csv(self, path: Path, rows: list[tuple[int, list[str]]], raw: bytes) -> None:
+        headers = rows[0][1]
         dialog = tk.Toplevel(self)
         dialog.title("CSV-Spalten zuordnen")
         dialog.transient(self)
         dialog.grab_set()
         ttk.Label(dialog, text="Welche Spalten enthalten Datum, Buchungstext und Betrag?").grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=14)
         options = [f"{i}: {h}" for i, h in enumerate(headers)]
+        suggested = suggested_columns(headers)
+        unset = "Bitte Spalte auswählen"
         vars_ = []
         explanations = (
             "Wähle die CSV-Spalte mit dem Buchungsdatum, zum Beispiel »Buchungstag«.",
@@ -927,17 +1028,28 @@ class App(TkinterDnD.Tk):
         )
         for row, label in enumerate(("Datum", "Buchungstext", "Betrag"), start=1):
             ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="w", padx=14, pady=5)
-            var = tk.StringVar(value=options[min(row - 1, len(options) - 1)])
-            ttk.Combobox(dialog, textvariable=var, values=options, state="readonly", width=48).grid(row=row, column=1, padx=14, pady=5)
+            matches = suggested[row - 1]
+            var = tk.StringVar(value=options[matches[0]] if len(matches) == 1 else unset)
+            ttk.Combobox(dialog, textvariable=var, values=(unset, *options), state="readonly", width=48).grid(row=row, column=1, padx=14, pady=5)
             HelpIcon(dialog, label, explanations[row - 1]).grid(row=row, column=2, sticky="w", padx=(0, 10))
             vars_.append(var)
         def commit() -> None:
             try:
+                if any(v.get() == unset for v in vars_):
+                    raise ValueError("Bitte zuerst alle drei Spalten auswählen.")
                 indices = [int(v.get().split(":", 1)[0]) for v in vars_]
-                imported = 0
-                skipped = 0
+                if len(set(indices)) != 3:
+                    raise ValueError("Bitte drei verschiedene Spalten für Datum, Text und Betrag auswählen.")
+                imported = skipped = duplicates = linked = 0
+                imported_at = datetime.now().astimezone().isoformat(timespec="seconds")
+                digest = hashlib.sha256(raw).hexdigest()
+                mapping = json.dumps({name: {"spalte": index + 1, "titel": headers[index]}
+                                      for name, index in zip(("Datum", "Buchungstext", "Betrag"), indices)}, ensure_ascii=False)
                 with self.conn:
-                    for row in rows[1:]:
+                    self.conn.execute("INSERT OR IGNORE INTO csv_originals(digest,payload) VALUES(?,?)", (digest, raw))
+                    import_id = self.conn.execute("INSERT INTO csv_imports(filename,digest,imported_at,mapping) VALUES(?,?,?,?)",
+                                                  (path.name, digest, imported_at, mapping)).lastrowid
+                    for line, row in rows[1:]:
                         if max(indices) >= len(row):
                             skipped += 1
                             continue
@@ -948,11 +1060,24 @@ class App(TkinterDnD.Tk):
                         except (ValueError, InvalidOperation):
                             skipped += 1
                             continue
-                        cur = self.conn.execute("INSERT OR IGNORE INTO transactions(tx_date,description,amount_cents,source,created_at) VALUES(?,?,?,?,?)", (tx_date, desc, cents, path.name, datetime.now().isoformat(timespec="seconds")))
-                        imported += cur.rowcount
+                        key = (tx_date, desc, cents, path.name)
+                        cur = self.conn.execute("INSERT OR IGNORE INTO transactions(tx_date,description,amount_cents,source,created_at) VALUES(?,?,?,?,?)", (*key, imported_at))
+                        if cur.rowcount:
+                            imported += 1
+                            tx_id, kind = cur.lastrowid, "Beim Import erfasst"
+                        else:
+                            duplicates += 1
+                            old = self.conn.execute("SELECT id FROM transactions WHERE tx_date=? AND description=? AND amount_cents=? AND source=?", key).fetchone()
+                            if old is None:
+                                continue
+                            tx_id, kind = old[0], "Nachträglich zugeordnet"
+                        link = self.conn.execute("INSERT OR IGNORE INTO transaction_provenance VALUES(?,?,?,?)", (tx_id, import_id, line, kind))
+                        if kind == "Nachträglich zugeordnet":
+                            linked += link.rowcount
+                    self.conn.execute("UPDATE csv_imports SET skipped=?,duplicates=? WHERE id=?", (skipped, duplicates, import_id))
                 dialog.destroy()
                 self.refresh_transactions()
-                messagebox.showinfo("Import abgeschlossen", f"{imported} Buchungen übernommen; {skipped} Zeilen übersprungen oder bereits vorhanden.")
+                messagebox.showinfo("Import abgeschlossen", f"Neu übernommen: {imported}\nBereits vorhanden: {duplicates}\nZeilen mit nicht lesbaren Daten: {skipped}\nAltbuchungen mit Originaldatei verknüpft: {linked}")
             except Exception as exc:
                 messagebox.showerror("CSV-Import", str(exc), parent=dialog)
         ttk.Button(dialog, text="Importieren", command=commit).grid(row=4, column=1, sticky="e", padx=14, pady=14)
@@ -1040,6 +1165,8 @@ class App(TkinterDnD.Tk):
 
     def _finish_folder_import(self, imported: int, duplicates: int, errors: int) -> None:
         self.folder_button.configure(state="normal")
+        if imported:
+            self.tabs.select(self.letters)
         self.refresh_documents()
         self.drop_hint.configure(text="Dateien hierher ziehen und ablegen: PDF, CSV, Bilder, Tabellen, Schreiben und mehr")
         self.doc_status.configure(text=f"{imported} neu importiert | {duplicates} Dubletten übersprungen | {errors} Fehler")
@@ -1068,7 +1195,7 @@ class App(TkinterDnD.Tk):
             with self.conn:
                 self.conn.execute("INSERT INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256,file_type,classification_confidence,classification_reason) VALUES(?,?,?,?,?,?,?,?,?,?)", (source.name, str(dest), datetime.now().isoformat(timespec="seconds"), extracted, source.name, category, digest, document_category(source), confidence, reason))
             self.refresh_documents()
-            messagebox.showinfo("Import abgeschlossen", "Die Datei wurde lokal abgelegt. Bitte prüfe erkannte Datumsangaben selbst.")
+            messagebox.showinfo("Import abgeschlossen", f"Einsortiert als: {category}\n\n{reason}")
         except (OSError, sqlite3.Error) as exc:
             messagebox.showerror("Import fehlgeschlagen", str(exc))
 
@@ -1184,6 +1311,7 @@ class App(TkinterDnD.Tk):
     def show_document(self, _event=None) -> None:
         selected = self.doc_tree.selection()
         self.trash_selection.state(["!disabled"] if selected else ["disabled"])
+        self.archive_csv_button.state(["!disabled"] if len(selected) == 1 and self.doc_tree.set(selected[0], "file_type") == "CSV" else ["disabled"])
         if not selected:
             self.doc_text.delete("1.0", "end")
             return

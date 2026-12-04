@@ -7,6 +7,7 @@ import re
 import socket
 import ssl
 import threading
+import time
 import tkinter as tk
 import urllib.error
 import urllib.request
@@ -48,6 +49,11 @@ SOURCES = (
     ("gew19", "§ 19 GewStG · Vorauszahlungen", BASE_URL + "gewstg/__19.html", "Vorauszahlungen"),
     ("gew25", "§ 25 GewStDV · Gewerbesteuererklärung", BASE_URL + "gewstdv_1955/__25.html", "Gewerbesteuererklärung"),
     ("ao108", "§ 108 AO · Fristen und Termine", BASE_URL + "ao_1977/__108.html", "Fristen und Termine"),
+    ("ao146", "§ 146 AO · Ordnung der Aufzeichnungen", BASE_URL + "ao_1977/__146.html", "Ordnungsvorschriften für die Buchführung"),
+    ("ao147", "§ 147 AO · Aufbewahrung von Unterlagen", BASE_URL + "ao_1977/__147.html", "Ordnungsvorschriften für die Aufbewahrung"),
+    ("gobd26", "BMF · GoBD, amtliches AO-Handbuch",
+     "https://lsth.bundesfinanzministerium.de/ao/2026/Anhaenge/BMF-Schreiben-und-gleichlautende-Laendererlasse/Anhang-33/inhalt.html",
+     "Grundsätze zur ordnungsmäßigen Führung und Aufbewahrung"),
 )
 CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 BETWEEN_SOURCES_MS = 1000
@@ -97,7 +103,7 @@ def certificate_error(reason):
     return "TLS · Windows konnte das Zertifikat nicht bestätigen"
 
 
-def public_fingerprint(url, marker):
+def public_fingerprint(url, marker, retry_temporary=True):
     request = urllib.request.Request(url, headers={
         "User-Agent": f"Steuerhelfer/{CURRENT_VERSION} (Quellenabgleich)",
         "Accept": "text/html, application/xhtml+xml;q=0.9",
@@ -127,7 +133,11 @@ def public_fingerprint(url, marker):
             parser.close()
     except urllib.error.HTTPError as error:
         code = error.code
+        retry_after = error.headers.get("Retry-After", "").strip()
         error.close()
+        if retry_temporary and code in (502, 503, 504) and retry_after in ("", "0", "1"):
+            time.sleep(1)
+            return public_fingerprint(url, marker, retry_temporary=False)
         return None, {
             403: "HTTP 403 · Zugriff abgelehnt", 404: "HTTP 404 · Seite nicht gefunden",
             429: "HTTP 429 · später erneut prüfen", 503: "HTTP 503 · Server nicht verfügbar",
@@ -145,7 +155,7 @@ def public_fingerprint(url, marker):
         return None, "Netzwerkverbindung fehlgeschlagen"
     except (EOFError, ValueError, AssertionError, http.client.HTTPException, zlib.error):
         return None, "Seitenformat konnte nicht gelesen werden"
-    text = " ".join("".join(parser.parts).split())
+    text = " ".join("".join(parser.parts).replace("\u200b", "").replace("\u00ad", "").split())
     position = text.casefold().find(marker.casefold())
     if position < 0 and marker == "Auswahl der Jahresausgaben":
         position = text.casefold().find("amtliches einkommensteuer-handbuch 2025")
@@ -153,10 +163,16 @@ def public_fingerprint(url, marker):
         return None, "Erwarteter Text fehlt"
     text = text[position:]
     if url == BMF_USTAE:
-        edition = re.match(r"konsolidierte Fassung vom\s+(\d{1,2}\.\s+\w+\s+\d{4})", text, re.IGNORECASE)
-        if edition is None:
-            return None, "Ausgabedatum fehlt"
-        text = edition.group(1)
+        edition = re.search(
+            r"konsolidierte\s+fassung\s+vom\s*[:–-]?\s*(\d{1,2}\.\s*[^\W\d_]+\s+\d{4})",
+            text, re.IGNORECASE,
+        )
+        if edition:
+            text = re.sub(r"\.(?=\S)", ". ", edition.group(1))
+        else:
+            # The BMF can change the wording of the download link. The verified
+            # topic page still provides a comparison snapshot in this case.
+            text = "BMF-Themenseite: " + text
     if len(text) < 10:
         return None, "Seiteninhalt unvollständig"
     return hashlib.sha256(text.encode("utf-8")).hexdigest(), ""

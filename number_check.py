@@ -128,7 +128,7 @@ def open_number_check(parent, connection, year, guide_answers):
     ).fetchall()
     docs = connection.execute(
         """SELECT filename,extracted_text FROM documents WHERE trashed_at IS NULL
-           AND category IN ('Rechnung','Rechnung / Beleg') AND extracted_text<>''""",
+           AND category IN ('Rechnung','Rechnung / Beleg','Kassenbeleg') AND extracted_text<>''""",
     ).fetchall()
     dialog = tk.Toplevel(parent, bg=current_color(parent, BG))
     dialog.title(f"Zahlencheck · {year}")

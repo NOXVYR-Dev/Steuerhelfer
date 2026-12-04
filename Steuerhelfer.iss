@@ -30,5 +30,20 @@ Name: "{autoprograms}\Steuerhelfer"; Filename: "{app}\Steuerhelfer.exe"
 Name: "{autodesktop}\Steuerhelfer"; Filename: "{app}\Steuerhelfer.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Steuerhelfer.exe"; Flags: nowait skipifnotsilent
+Filename: "{app}\Steuerhelfer.exe"; Description: "Steuerhelfer starten"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\Steuerhelfer.exe"; Flags: nowait skipifnotsilent; Check: UpdaterNeedsInstallerLaunch
+
+[Code]
+function UpdaterNeedsInstallerLaunch: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/CLOSEAPPLICATIONS') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+end;
 

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -69,7 +70,8 @@ def download_and_install(download_url: str, app_window) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     installer = target_dir / "Steuerhelfer-Setup.exe"
     installer.write_bytes(payload)
-    installed_app = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / APP_NAME / "Steuerhelfer.exe"
+    installed_app = Path(sys.executable) if getattr(sys, "frozen", False) else (
+        Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / APP_NAME / "Steuerhelfer.exe")
     handoff = target_dir / "install-and-restart.ps1"
     def ps_quote(value: str) -> str:
         return "'" + value.replace("'", "''") + "'"
@@ -86,3 +88,4 @@ if ($setup.ExitCode -eq 0 -and (Test-Path -LiteralPath $app)) {{ Start-Process -
     subprocess.Popen([powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(handoff)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
     app_window.after(1200, app_window.destroy)
     return installer
+

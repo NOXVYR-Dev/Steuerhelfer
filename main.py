@@ -94,7 +94,7 @@ def connect() -> sqlite3.Connection:
             conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_sha256 ON documents(sha256)")
     schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
-    upgrade_names = schema_version < 3
+    upgrade_names = schema_version < 4
     old_docs = conn.execute("SELECT id,filename,extracted_text FROM documents WHERE classification_confidence!='Manuell' AND (? OR file_type='')", (upgrade_names,)).fetchall()
     for doc_id, filename, extracted in old_docs:
         file_type = document_category(Path(filename))
@@ -106,8 +106,8 @@ def connect() -> sqlite3.Connection:
             damaged = re.sub(r"[^\x00-\x7f]", "\ufffd", category)
             if damaged != category:
                 conn.execute("UPDATE documents SET category=? WHERE category=?", (category, damaged))
-    if schema_version < 3:
-        conn.execute("PRAGMA user_version=3")
+    if schema_version < 4:
+        conn.execute("PRAGMA user_version=4")
     conn.commit()
     return conn
 
@@ -336,7 +336,7 @@ DOCUMENT_TITLES = {
 
 BASE_CATEGORIES = {
     "Zu prüfen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung",
-    "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges", "Buchungstabelle",
+    "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges", "Buchungstabelle", "Twitch-Analyse",
 }
 
 
@@ -362,6 +362,22 @@ def suggested_columns(row):
             for aliases in COLUMN_ALIASES.values()]
 
 
+def twitch_analytics_header(names):
+    twitch_signals = {
+        "prime einnahmen", "prime revenue", "bits einnahmen", "bits revenue",
+        "turbo einnahmen", "turbo revenue", "geschenk abos gesamt", "gifted subs",
+        "einnahmen von geschenk abos", "gifted sub revenue",
+    }
+    analytics_signals = {
+        "gestreamte minuten", "minutes streamed", "werbepausen minuten", "ad break minutes",
+        "neue interagierende zuschauer", "new engaged viewers", "bezahlte abos gesamt",
+        "paid subs total", "werbeeinnahmen", "ad revenue",
+    }
+    payout_signals = {"auszahlungsdatum", "auszahlungsbetrag", "payout date", "payout amount", "payment date"}
+    return (len(names & twitch_signals) >= 2 and bool(names & analytics_signals)
+            and bool(names & {"datum", "date"}) and not names & payout_signals)
+
+
 def csv_document_kind(text, filename):
     """Recognize CSV families from headings, avoiding matches in booking text."""
     for delimiter in (";", ",", "\t"):
@@ -373,6 +389,8 @@ def csv_document_kind(text, filename):
             names = set(column_names(header))
             if len(names) < 3:
                 continue
+            if twitch_analytics_header(names):
+                return "Twitch-Analyse", "Hoch", "Twitch-Statistikspalten für Streams, Abos und Einnahmen erkannt"
             if {"date", "type", "amount", "net"} <= names and names & {"fees taxes", "fees and taxes", "tax details"}:
                 return "Etsy-Abrechnung", "Hoch", "CSV-Spalten für Transaktionen, Gebühren und Nettobetrag erkannt"
             for platform, category in (("twitch", "Twitch-Abrechnung"), ("spreadshirt", "Spreadshirt-Abrechnung"),
@@ -453,6 +471,8 @@ def document_next_step(category: str) -> str:
         return "Im Original prüfen, ob eine Antwort, Zahlung oder ein Nachweis verlangt wird. Bestätigte Termine unter Fristen eintragen."
     if category in {"Kontoauszug", "Bank / Kontoauszug", "Buchungstabelle"}:
         return "Zeitraum auf Lücken prüfen. Für die Buchungsliste bei Bedarf den CSV-Export des Kontos im Reiter Buchungen laden."
+    if category == "Twitch-Analyse":
+        return "Für den Auszahlungsabgleich im Twitch-Creator-Dashboard den Auszahlungsverlauf öffnen und den tatsächlichen Zahlungseingang auf dem Konto prüfen."
     if category.endswith("-Abrechnung") or category == "Plattformabrechnung":
         return "Verkäufe, Gebühren, Erstattungen und Auszahlungen mit dem Konto abgleichen. Eine Auszahlung kann mehrere Vorgänge zusammenfassen."
     if category in {"Rechnung", "Rechnung / Beleg", "Kassenbeleg", "Gutschrift"}:
@@ -987,6 +1007,14 @@ class App(TkinterDnD.Tk):
         try:
             raw = Path(file).read_bytes()
             text = decode_text(raw)
+            detected = csv_document_kind(text, re.sub(r"[_-]+", " ", plain(Path(original_name or file).stem)))
+            if detected and detected[0] == "Twitch-Analyse":
+                self.tabs.select(self.letters)
+                if archived_file:
+                    messagebox.showinfo("Twitch-Analyse", "Der Statistikexport liegt bereits unter Schreiben. Für Buchungen nutze den Kontoauszug mit dem tatsächlichen Twitch-Zahlungseingang.", parent=self)
+                else:
+                    self.import_document(Path(file))
+                return
             try:
                 dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t,")
             except csv.Error:
@@ -1173,8 +1201,8 @@ class App(TkinterDnD.Tk):
         note = "\n\nBereits vorhandene Dateien können auch im Papierkorb liegen." if duplicates else ""
         messagebox.showinfo("Ordnerimport abgeschlossen", f"Neu importiert: {imported}\nBereits vorhanden: {duplicates}\nFehler: {errors}{note}")
 
-    def import_document(self) -> None:
-        file = filedialog.askopenfilename(title="Dateien auswählen", filetypes=(("Unterlagen", "*.pdf *.txt *.csv *.xlsx *.docx *.eml *.png *.jpg *.jpeg"), ("Alle Dateien", "*.*")))
+    def import_document(self, source_file=None) -> None:
+        file = source_file or filedialog.askopenfilename(title="Dateien auswählen", filetypes=(("Unterlagen", "*.pdf *.txt *.csv *.xlsx *.docx *.eml *.png *.jpg *.jpeg"), ("Alle Dateien", "*.*")))
         if not file:
             return
         source = Path(file)
@@ -1195,7 +1223,8 @@ class App(TkinterDnD.Tk):
             with self.conn:
                 self.conn.execute("INSERT INTO documents(filename,stored_path,imported_at,extracted_text,relative_path,category,sha256,file_type,classification_confidence,classification_reason) VALUES(?,?,?,?,?,?,?,?,?,?)", (source.name, str(dest), datetime.now().isoformat(timespec="seconds"), extracted, source.name, category, digest, document_category(source), confidence, reason))
             self.refresh_documents()
-            messagebox.showinfo("Import abgeschlossen", f"Einsortiert als: {category}\n\n{reason}")
+            note = f"\n\n{document_next_step(category)}" if category == "Twitch-Analyse" else ""
+            messagebox.showinfo("Import abgeschlossen", f"Einsortiert als: {category}\n\n{reason}{note}")
         except (OSError, sqlite3.Error) as exc:
             messagebox.showerror("Import fehlgeschlagen", str(exc))
 
@@ -1311,7 +1340,7 @@ class App(TkinterDnD.Tk):
     def show_document(self, _event=None) -> None:
         selected = self.doc_tree.selection()
         self.trash_selection.state(["!disabled"] if selected else ["disabled"])
-        self.archive_csv_button.state(["!disabled"] if len(selected) == 1 and self.doc_tree.set(selected[0], "file_type") == "CSV" else ["disabled"])
+        self.archive_csv_button.state(["disabled"])
         if not selected:
             self.doc_text.delete("1.0", "end")
             return
@@ -1319,6 +1348,8 @@ class App(TkinterDnD.Tk):
         if not row:
             return
         filename, stored_path, relative, category, extracted, file_type, confidence, reason, custom_title = row
+        if len(selected) == 1 and file_type == "CSV" and category != "Twitch-Analyse":
+            self.archive_csv_button.state(["!disabled"])
         self.doc_reclassify_var.set(category)
         dates = sorted(set(re.findall(r"\b(?:0?[1-9]|[12]\d|3[01])[./](?:0?[1-9]|1[0-2])[./](?:20\d{2})\b", extracted)))
         title = custom_title or document_display_name(filename, category)

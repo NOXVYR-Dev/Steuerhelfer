@@ -37,12 +37,16 @@ def build_checks(conn, year, answers):
     ).fetchall()
     docs = conn.execute(
         """SELECT id, filename, display_title, category FROM documents
-           WHERE trashed_at IS NULL AND category IN (?,?,?,?,?,?,?) ORDER BY id""", (*BELEG, *PLATFORM),
+           WHERE trashed_at IS NULL AND category IN (?,?,?,?,?,?,?,?) ORDER BY id""", (*BELEG, *PLATFORM, "Twitch-Analyse"),
     ).fetchall()
     year_token = re.compile(r"(?<!\d)" + re.escape(year) + r"(?!\d)")
     receipts_in_archive = [row for row in docs if row[3] in BELEG]
     named_for_year = [row for row in receipts_in_archive if year_token.search(f"{row[1]} {row[2]}")]
     platforms = [row for row in docs if row[3] in PLATFORM]
+    twitch_analytics = [row for row in docs if row[3] == "Twitch-Analyse"]
+    platform_tip = "Wenn ihr Etsy, Twitch oder Spreadshirt genutzt habt, vergleicht den Plattformexport mit der Bankauszahlung. Prüft, ob dieselbe Zahlung in beiden Dateien auftaucht."
+    if twitch_analytics:
+        platform_tip += " Zur Twitch-Analyse bitte zusätzlich den Auszahlungsverlauf und den tatsächlichen Zahlungseingang heranziehen."
     receipts, expenses = answers.get("receipts", ""), answers.get("expenses", "")
     cashflow_stamp = (count, outgoing, newest, debit_total, receipts, expenses)
     evidence = f"{outgoing} CSV-Abflüsse im Steuerjahr {year}." if count else f"Für {year} sind bisher keine CSV-Buchungen erfasst."
@@ -55,8 +59,9 @@ def build_checks(conn, year, answers):
               f"{len(receipts_in_archive)} Rechnungen oder Belege im Archiv, davon {len(named_for_year)} mit {year} im Titel oder Dateinamen. Das ist noch kein Abgleich mit einzelnen Käufen.",
               (tuple(row[0] for row in receipts_in_archive), tuple(row[0] for row in named_for_year), newest, count)),
         Check("platforms", "Sind Verkäufe, Gebühren und Erstattungen erfasst?",
-              "Wenn ihr Etsy, Twitch oder Spreadshirt genutzt habt, vergleicht den Plattformexport mit der Bankauszahlung. Prüft, ob dieselbe Zahlung in beiden Dateien auftaucht.",
-              f"{len(platforms)} erkannte Plattformabrechnungen im Archiv, über alle Jahre.", (tuple(row[0] for row in platforms), newest, count, receipts)),
+              platform_tip,
+              f"{len(platforms)} erkannte Plattformabrechnungen im Archiv, über alle Jahre.",
+              (tuple(row[0] for row in platforms), tuple(row[0] for row in twitch_analytics), newest, count, receipts)),
     ]
     if count:
         checks.append(Check("coverage", "Decken die Buchungen euren tatsächlichen Zeitraum ab?",

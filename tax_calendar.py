@@ -5,6 +5,7 @@ import tkinter as tk
 import webbrowser
 from datetime import date, timedelta
 from tkinter import ttk
+from field_help import HelpIcon
 
 from tax_guide import NO_ANSWER, YES_NO, YEARS
 
@@ -17,6 +18,12 @@ FIELDS = (
     ("income", "Einkommensteuer-Vorauszahlungen festgesetzt?", YES_NO),
     ("trade", "Gewerbesteuer-Vorauszahlungen festgesetzt?", YES_NO),
 )
+FIELD_HELP = {
+    "vat": "Wählt den Voranmeldungsrhythmus, der laut Finanzamt oder euren ELSTER-Unterlagen für dieses Jahr gilt. Bei Unsicherheit lasst das Feld offen.",
+    "extension": "Wählt »Ja«, wenn für diesen Voranmeldungsrhythmus eine Dauerfristverlängerung gilt. Schaut dazu in eure Unterlagen oder in Mein ELSTER.",
+    "income": "Schaut im Einkommensteuer-Vorauszahlungsbescheid nach, ob für dieses Steuerjahr Zahlungen festgesetzt wurden. Die App zeigt dann die üblichen Plantermine.",
+    "trade": "Schaut im Gewerbesteuer-Vorauszahlungsbescheid der zuständigen Stelle nach, ob für das gewählte Jahr Vorauszahlungen festgesetzt wurden.",
+}
 
 
 def planning_date(year, month, day):
@@ -77,8 +84,11 @@ class TaxCalendar(ttk.Frame):
             ttk.Label(slot, text=label).pack(anchor="w")
             value = tk.StringVar(value=NO_ANSWER)
             self.values[key] = value
-            widget = ttk.Combobox(slot, textvariable=value, values=options, state="readonly", width=33)
-            widget.pack(anchor="w")
+            field = ttk.Frame(slot)
+            field.pack(anchor="w")
+            widget = ttk.Combobox(field, textvariable=value, values=options, state="readonly", width=30)
+            widget.pack(side="left")
+            HelpIcon(field, label, FIELD_HELP[key]).pack(side="left", padx=(5, 0))
             widget.bind("<<ComboboxSelected>>", self.save_choice)
         self.notice = ttk.Label(self, wraplength=800, justify="left")
         self.notice.pack(fill="x", pady=(4, 8))

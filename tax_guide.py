@@ -6,6 +6,7 @@ import tkinter as tk
 import webbrowser
 from decimal import Decimal
 from tkinter import messagebox, ttk
+from field_help import HelpIcon
 from review_coach import ReviewCoach, build_checks
 from ui_theme import BG, INK, LINE, MINT, MUTED, PAPER, TEAL, GuideIllustration
 
@@ -54,6 +55,21 @@ STEP_TIPS = (
     ("Buchungen abgleichen", "Ihr könnt eine CSV-Datei als Grundlage nehmen und die vorgeschlagenen Beträge vor dem Speichern anpassen."),
     ("Beide Varianten vergleichen", "Vergleicht die Berechnung für die gemeinsame Erklärung mit der Summe beider Einzelberechnungen. Nutzt dafür jeweils dasselbe Steuerjahr und denselben Datenstand."),
 )
+FIELD_HELP = {
+    "first_name": ("Dein Name", "Trag deinen Vornamen so ein, wie er in der App angezeigt werden soll, zum Beispiel Anna. Ein Nachname ist für die Zuordnung in der App optional."),
+    "second_name": ("Zweiter Name", "Trag den Vornamen der zweiten Person ein, zum Beispiel Alex. Der Name erscheint später bei der Gewerbeauswahl und beim Vergleich der Veranlagungen."),
+    "eligible": ("Voraussetzungen nach § 26 EStG", "Für die Wahl der Ehegattenveranlagung kommt es unter anderem darauf an, ob beide unbeschränkt einkommensteuerpflichtig sind und nicht dauernd getrennt leben. Prüft bei Heirat, Trennung oder Auslandsbezug die Bedingungen für das gewählte Jahr. Bei Unsicherheit wählt »Noch offen«."),
+    "joint": ("Veranlagung", "Zusammenveranlagung bedeutet eine gemeinsame Einkommensteuererklärung. Bei der Einzelveranlagung wird jede Person einzeln veranlagt. Wenn ihr erst beide Ergebnisse vergleichen möchtet, lasst die Auswahl offen."),
+    "employment": ("Arbeitslohn", "Wählt »Ja«, wenn mindestens eine Person im gewählten Jahr Arbeitslohn mit Lohnsteuerbescheinigung hatte. Einkünfte aus dem eigenen Gewerbe zählen für diese Frage getrennt."),
+    "owner": ("Gewerbe zuordnen", "Wählt die Person, der das Gewerbe steuerlich zugeordnet ist. Schaut bei Unsicherheit in die Gewerbeanmeldung oder die letzte Steuererklärung. Für einen gemeinsam geführten Betrieb wählt »Mehrere Beteiligte / anderer Fall«."),
+    "method": ("Gewinnermittlung", "Wählt die für das Gewerbe geklärte Methode. Eine Anlage EÜR in der Vorjahreserklärung kann euch bei der Zuordnung helfen. Bei unklarer oder geänderter Methode lasst das Feld offen."),
+    "request": ("Gewerbesteuererklärung", "Wählt »Ja«, wenn das Finanzamt eine Gewerbesteuererklärung für das gewählte Jahr angefordert hat. Schaut im Schreiben nach dem Jahr und der genannten Frist."),
+    "vat": ("Umsatzsteuerstatus", "Übernehmt den Status, der für das Gewerbe in diesem Jahr geklärt wurde. Schaut in eure steuerlichen Unterlagen oder fragt bei Unsicherheit nach."),
+    "foreign": ("Auslandsbezug", "Prüft auch Gebühren und Leistungen von Plattformen. Schaut auf den tatsächlichen Vertragspartner und die Abrechnung. Wenn ihr es noch nicht geprüft habt, wählt »Noch offen«."),
+    "started": ("Gründungsjahr", "Wählt »Ja«, wenn ihr das Gewerbe im ausgewählten Steuerjahr neu begonnen habt. Schaut bei Bedarf in die Gewerbeanmeldung oder den Fragebogen zur steuerlichen Erfassung."),
+    "receipts": ("Betriebseinnahmen", "Tragt die abgeglichene Summe der Betriebseinnahmen für dieses Steuerjahr ein, zum Beispiel 1200,50. Die CSV-Vorschläge könnt ihr als Ausgangspunkt nutzen. Doppelte Zuflüsse und private Bewegungen vorher prüfen."),
+    "expenses": ("Betriebsausgaben", "Tragt die abgeglichene Summe der Betriebsausgaben für dieses Jahr als positiven Betrag ein, zum Beispiel 350,25. Prüft die Belege und den betrieblichen Anteil."),
+}
 
 
 def owner_labels(answers):
@@ -152,6 +168,7 @@ class TaxGuide(ttk.Frame):
         ttk.Label(top, text="Steuerassistent", font=("Segoe UI", 19, "bold")).pack(side="left")
         picker = ttk.Combobox(top, state="readonly", textvariable=self.year, values=YEARS, width=8)
         picker.pack(side="right")
+        HelpIcon(top, "Steuerjahr", "Wählt das Kalenderjahr, für das ihr die Erklärung vorbereitet. Eine in diesem Jahr abgegebene Erklärung kann sich auf das Vorjahr beziehen.").pack(side="right", padx=(0, 3))
         ttk.Label(top, text="Steuerjahr").pack(side="right", padx=8)
         picker.bind("<<ComboboxSelected>>", self.change_year)
         self.progress = ttk.Frame(self)
@@ -161,15 +178,25 @@ class TaxGuide(ttk.Frame):
             slot = tk.Frame(self.progress, bg=PAPER)
             slot.grid(row=0, column=i, sticky="ew", padx=(0, 5))
             self.progress.columnconfigure(i, weight=1, uniform="steps")
-            label = tk.Label(slot, text=f"{i + 1:02d}   {caption}", anchor="w", bg=PAPER, font=("Segoe UI Semibold", 9))
+            label = tk.Label(slot, text=f"{i + 1:02d}   {caption}", anchor="w", bg=PAPER, font=("Segoe UI Semibold", 10))
             label.pack(fill="x", pady=(0, 4))
             line = tk.Frame(slot, height=3)
             line.pack(fill="x")
             self.progress_items.append((label, line))
         content = ttk.Frame(self)
         content.pack(fill="both", expand=True)
-        self.body = ttk.Frame(content)
-        self.body.pack(side="left", fill="both", expand=True, padx=(0, 20))
+        question_area = ttk.Frame(content)
+        question_area.pack(side="left", fill="both", expand=True, padx=(0, 14))
+        self.form_canvas = tk.Canvas(question_area, width=1, bg=PAPER, highlightthickness=0, takefocus=False)
+        self.form_canvas.pack(side="left", fill="both", expand=True)
+        bar = ttk.Scrollbar(question_area, orient="vertical", command=self.form_canvas.yview)
+        bar.pack(side="right", fill="y")
+        self.form_canvas.configure(yscrollcommand=bar.set)
+        self.body = ttk.Frame(self.form_canvas)
+        self.form_window = self.form_canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self.form_labels = []
+        self.form_canvas.bind("<Configure>", self.resize_questions)
+        self.body.bind("<Configure>", lambda _event: self.form_canvas.configure(scrollregion=self.form_canvas.bbox("all")))
         sidebar = tk.Frame(content, bg=BG, width=251, highlightthickness=1, highlightbackground=LINE)
         sidebar.pack(side="right", fill="y")
         sidebar.pack_propagate(False)
@@ -182,7 +209,7 @@ class TaxGuide(ttk.Frame):
         bubble.pack(fill="x", padx=12)
         self.tip_title = tk.Label(bubble, bg=MINT, fg=TEAL, font=("Segoe UI Semibold", 11), wraplength=198, justify="left")
         self.tip_title.pack(anchor="w")
-        self.tip_text = tk.Label(bubble, bg=MINT, fg=INK, font=("Segoe UI", 9), wraplength=198, justify="left")
+        self.tip_text = tk.Label(bubble, bg=MINT, fg=INK, font=("Segoe UI", 10), wraplength=198, justify="left")
         self.tip_text.pack(anchor="w", pady=(4, 0))
         ttk.Button(sidebar, text="Belegcheck öffnen", command=self.open_review).pack(fill="x", padx=12, pady=(8, 0))
         footer = ttk.Frame(self)
@@ -199,6 +226,20 @@ class TaxGuide(ttk.Frame):
         sources.configure(menu=menu)
         sources.pack(side="left", padx=8)
         self.load(self.year.get())
+
+    def resize_questions(self, event):
+        self.form_canvas.itemconfigure(self.form_window, width=event.width)
+        for label in self.form_labels:
+            label.configure(wraplength=max(180, event.width - 12))
+
+    def field_row(self, parent, key, value, options=None, width=None):
+        row = ttk.Frame(parent)
+        row.pack(anchor="w", fill="x")
+        widget = (ttk.Combobox(row, state="readonly", textvariable=value, values=options, width=width or 37)
+                  if options else ttk.Entry(row, textvariable=value, width=width or 24))
+        widget.pack(side="left")
+        HelpIcon(row, *FIELD_HELP[key]).pack(side="left", padx=(5, 0))
+        return widget
 
     def checks(self):
         answers = dict(self.answers)
@@ -348,6 +389,7 @@ class TaxGuide(ttk.Frame):
             ttk.Combobox(form, state="readonly", values=("Erstattung", "Nachzahlung"), textvariable=kind, width=14).grid(row=i, column=1, padx=4)
             ttk.Entry(form, textvariable=value, width=12).grid(row=i, column=2, padx=4)
             ttk.Label(form, text="EUR").grid(row=i, column=3)
+            HelpIcon(form, title, "Übernehmt den Ergebnisbetrag aus dieser Mein-ELSTER-Berechnung. Wählt »Erstattung« oder »Nachzahlung« und gebt den Betrag ohne Minuszeichen ein.").grid(row=i, column=4, padx=(4, 0))
         result = tk.StringVar()
         ttk.Label(panel, textvariable=result, foreground=TEAL, wraplength=560, justify="left", font=("Segoe UI Semibold", 10)).pack(fill="x", pady=(12, 4))
 
@@ -380,6 +422,8 @@ class TaxGuide(ttk.Frame):
         for child in self.body.winfo_children():
             child.destroy()
         self.inputs = {}
+        self.form_labels = []
+        self.form_canvas.yview_moveto(0)
         title, note, fields = STEPS[self.step]
         for index, (caption, line) in enumerate(self.progress_items):
             caption.configure(fg=TEAL if index == self.step else INK if index < self.step else MUTED)
@@ -387,7 +431,9 @@ class TaxGuide(ttk.Frame):
         self.illustration.transition()
         ttk.Label(self.body, text=title, font=("Segoe UI Semibold", 17)).pack(anchor="w")
         if note:
-            ttk.Label(self.body, text=note, style="Muted.TLabel", wraplength=490, justify="left").pack(anchor="w", pady=(4, 6))
+            hint = ttk.Label(self.body, text=note, style="Muted.TLabel", wraplength=max(180, self.form_canvas.winfo_width() - 12), justify="left")
+            hint.pack(anchor="w", pady=(4, 6))
+            self.form_labels.append(hint)
         if self.step == 0:
             names = ttk.Frame(self.body)
             names.pack(fill="x", pady=(2, 2))
@@ -397,9 +443,11 @@ class TaxGuide(ttk.Frame):
                 ttk.Label(group, text=label).pack(anchor="w", pady=(0, 3))
                 value = tk.StringVar(value=self.answers.get(key, ""))
                 self.inputs[key] = value
-                ttk.Entry(group, textvariable=value, width=21).pack(anchor="w")
+                self.field_row(group, key, value, width=17)
         for key, label, options in fields:
-            ttk.Label(self.body, text=label, wraplength=490, justify="left").pack(anchor="w", pady=(6, 2))
+            field_label = ttk.Label(self.body, text=label, wraplength=max(180, self.form_canvas.winfo_width() - 12), justify="left")
+            field_label.pack(anchor="w", pady=(6, 2))
+            self.form_labels.append(field_label)
             saved_value = self.answers.get(key, NO_ANSWER if options else "")
             if key == "owner":
                 labels = owner_labels(self.answers)
@@ -407,9 +455,7 @@ class TaxGuide(ttk.Frame):
                 saved_value = labels.get(saved_value, saved_value)
             entry = tk.StringVar(value=saved_value)
             self.inputs[key] = entry
-            widget = (ttk.Combobox(self.body, state="readonly", textvariable=entry, values=options, width=42)
-                      if options else ttk.Entry(self.body, textvariable=entry, width=25))
-            widget.pack(anchor="w")
+            self.field_row(self.body, key, entry, options)
         if self.step == 3:
             ttk.Button(self.body, text="Vorschläge aus Buchungen", command=self.propose_amounts).pack(anchor="w", pady=(12, 4))
             self.csv_origin = tk.StringVar()
@@ -418,7 +464,7 @@ class TaxGuide(ttk.Frame):
             ttk.Button(self.body, text="Veranlagung vergleichen", style="Primary.TButton", command=self.compare_assessments).pack(anchor="w", pady=(6, 0))
             frame = ttk.Frame(self.body)
             frame.pack(fill="both", expand=True, pady=8)
-            text = tk.Text(frame, wrap="word", font=("Segoe UI", 10), padx=10, pady=8, width=1, height=8,
+            text = tk.Text(frame, wrap="word", font=("Segoe UI", 11), padx=10, pady=8, width=1, height=12,
                            bg=BG, fg=INK, relief="flat", highlightthickness=0)
             scroll = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
             text.configure(yscrollcommand=scroll.set)

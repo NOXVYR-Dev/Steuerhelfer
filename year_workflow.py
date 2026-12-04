@@ -42,8 +42,8 @@ class YearWorkflow(ttk.Frame):
             ttk.Button(row, text=action, command=command, width=16).pack(side="right")
             copy = tk.Frame(row, bg=BG)
             copy.pack(side="left", fill="x", expand=True, padx=8)
-            tk.Label(copy, text=title, bg=BG, fg=INK, font=("Segoe UI Semibold", 10)).pack(anchor="w")
-            status = tk.Label(copy, bg=BG, fg=MUTED, font=("Segoe UI", 9))
+            tk.Label(copy, text=title, bg=BG, fg=INK, font=("Segoe UI Semibold", 11)).pack(anchor="w")
+            status = tk.Label(copy, bg=BG, fg=MUTED, font=("Segoe UI", 10))
             status.pack(anchor="w")
             self.statuses[key] = status
         closing = ttk.Frame(self)

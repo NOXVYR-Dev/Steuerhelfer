@@ -28,6 +28,7 @@ DOCS = DATA / "documents"
 DB = DATA / "steuerhelfer.sqlite3"
 
 from updater import CURRENT_VERSION, download_and_install, get_update
+from field_help import HelpIcon
 from tax_guide import TaxGuide
 from tax_calendar import TaxCalendar
 from ui_theme import BG, NAVY, PAPER, configure_theme
@@ -389,8 +390,8 @@ class App(TkinterDnD.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Steuerhelfer - Windows-App")
-        self.geometry("1050x690")
-        self.minsize(850, 640)
+        self.geometry("1120x735")
+        self.minsize(890, 640)
         self.conn = connect()
         APP_HOME.mkdir(parents=True, exist_ok=True)
         summary_path = DATA / "drive_summary.json"
@@ -399,6 +400,7 @@ class App(TkinterDnD.Tk):
             shutil.copy2(seed_summary, summary_path)
         self.style = ttk.Style(self)
         configure_theme(self.style)
+        self.option_add("*TCombobox*Listbox.font", "{Segoe UI} 11")
         self.configure(background=BG)
         self._build()
         self.register_drag_targets(self)
@@ -416,10 +418,10 @@ class App(TkinterDnD.Tk):
         brand = tk.Frame(header, background=NAVY)
         brand.pack(side="left")
         tk.Label(brand, text="Steuerhelfer", font=("Segoe UI Semibold", 21), bg=NAVY, fg=PAPER).pack(anchor="w")
-        tk.Label(brand, text="Unterlagen, Buchungen und Steuertermine", font=("Segoe UI", 9), bg=NAVY, fg="#c1d1e4").pack(anchor="w")
+        tk.Label(brand, text="Unterlagen, Buchungen und Steuertermine", font=("Segoe UI", 11), bg=NAVY, fg="#c1d1e4").pack(anchor="w")
         self.update_button = ttk.Button(header, text="Nach Updates suchen", command=lambda: self.check_for_updates(manual=True))
         self.update_button.pack(side="right", padx=2)
-        tk.Label(header, text=f"Version {CURRENT_VERSION}", bg=NAVY, fg="#c1d1e4", font=("Segoe UI", 9)).pack(side="right", padx=14)
+        tk.Label(header, text=f"Version {CURRENT_VERSION}", bg=NAVY, fg="#c1d1e4", font=("Segoe UI", 10)).pack(side="right", padx=14)
         self.tabs = ttk.Notebook(self)
         self.tabs.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.overview = ttk.Frame(self.tabs, padding=18)
@@ -563,7 +565,7 @@ class App(TkinterDnD.Tk):
         ttk.Label(self.overview, text="Gesichtete Zahlen aus dem Gewerbeordner; bitte mit Originalunterlagen abgleichen.", wraplength=900, foreground="#52606d").pack(anchor="w", pady=(0, 8))
         self.summary_cards = ttk.Frame(self.overview)
         self.summary_cards.pack(fill="x", pady=(0, 10))
-        self.review_box = tk.Text(self.overview, height=13, wrap="word", font=("Segoe UI", 10), relief="solid", borderwidth=1)
+        self.review_box = tk.Text(self.overview, height=13, wrap="word", font=("Segoe UI", 11), relief="solid", borderwidth=1)
         self.review_box.pack(fill="both", expand=True)
         self.review_box.configure(state="disabled")
         ttk.Label(self.overview, text="Hinweis: Das Programm berechnet keine Steuer und sendet nichts ans Finanzamt oder ELSTER.", foreground="#8a4b08", wraplength=900).pack(anchor="w", pady=(12, 0))
@@ -610,6 +612,7 @@ class App(TkinterDnD.Tk):
         self.doc_category_var = tk.StringVar(value="Alle")
         self.doc_category_filter = ttk.Combobox(filters, textvariable=self.doc_category_var, values=("Alle",), state="readonly", width=20)
         self.doc_category_filter.pack(side="left", padx=6)
+        HelpIcon(filters, "Kategorie filtern", "Wähle einen Dokumenttyp, um nur passende Unterlagen anzuzeigen. Bei »Alle« bleibt das gesamte Archiv sichtbar.").pack(side="left")
         self.doc_search_var.trace_add("write", lambda *_: self.refresh_documents())
         self.doc_category_filter.bind("<<ComboboxSelected>>", lambda *_: self.refresh_documents())
 
@@ -641,7 +644,7 @@ class App(TkinterDnD.Tk):
         ttk.Button(preview_bar, text="Kategorie speichern", command=self.save_document_category).pack(side="left", padx=(0, 10))
         ttk.Button(preview_bar, text="Titel ändern", command=self.rename_document).pack(side="left")
         ttk.Button(preview_bar, text="Originaldatei öffnen", command=self.open_document).pack(side="right")
-        self.doc_text = tk.Text(self.letters, height=8, wrap="word", font=("Segoe UI", 10), relief="solid", borderwidth=1)
+        self.doc_text = tk.Text(self.letters, height=8, wrap="word", font=("Segoe UI", 11), relief="solid", borderwidth=1)
         self.doc_text.pack(fill="both", expand=True)
         self.doc_tree.bind("<<TreeviewSelect>>", self.show_document)
         self.doc_tree.bind("<Double-1>", lambda _event: self.open_document())
@@ -685,9 +688,9 @@ class App(TkinterDnD.Tk):
         for index, (title, value, detail, color) in enumerate(items):
             card = tk.Frame(self.dashboard_cards, bg=color, padx=14, pady=10, highlightthickness=1, highlightbackground="#d8dee8")
             card.grid(row=0, column=index, sticky="nsew", padx=(0 if index == 0 else 6, 0 if index == len(items) - 1 else 6))
-            tk.Label(card, text=title, bg=color, fg="#344054", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+            tk.Label(card, text=title, bg=color, fg="#344054", font=("Segoe UI", 11, "bold")).pack(anchor="w")
             tk.Label(card, text=value, bg=color, fg="#172b4d", font=("Segoe UI", 20, "bold")).pack(anchor="w", pady=(2, 0))
-            tk.Label(card, text=detail, bg=color, fg="#52606d", font=("Segoe UI", 8), wraplength=215, justify="left").pack(anchor="w", pady=(2, 0))
+            tk.Label(card, text=detail, bg=color, fg="#52606d", font=("Segoe UI", 10), wraplength=215, justify="left").pack(anchor="w", pady=(2, 0))
             self.dashboard_cards.columnconfigure(index, weight=1, uniform="dashboard")
 
     def import_drive_summary(self) -> None:
@@ -820,10 +823,16 @@ class App(TkinterDnD.Tk):
         ttk.Label(dialog, text="Welche Spalten enthalten Datum, Buchungstext und Betrag?").grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=14)
         options = [f"{i}: {h}" for i, h in enumerate(headers)]
         vars_ = []
+        explanations = (
+            "Wähle die CSV-Spalte mit dem Buchungsdatum, zum Beispiel »Buchungstag«.",
+            "Wähle die Spalte mit Verwendungszweck, Beschreibung oder Buchungstext.",
+            "Wähle die Spalte mit dem Buchungsbetrag. Prüfe, ob Ausgaben in der CSV ein Minuszeichen haben.",
+        )
         for row, label in enumerate(("Datum", "Buchungstext", "Betrag"), start=1):
             ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="w", padx=14, pady=5)
             var = tk.StringVar(value=options[min(row - 1, len(options) - 1)])
             ttk.Combobox(dialog, textvariable=var, values=options, state="readonly", width=48).grid(row=row, column=1, padx=14, pady=5)
+            HelpIcon(dialog, label, explanations[row - 1]).grid(row=row, column=2, sticky="w", padx=(0, 10))
             vars_.append(var)
         def commit() -> None:
             try:
@@ -1078,6 +1087,11 @@ class App(TkinterDnD.Tk):
             ttk.Label(dialog, text=label).grid(row=idx, column=0, sticky="w", padx=12, pady=6)
             var = tk.StringVar(value=default)
             ttk.Entry(dialog, textvariable=var, width=48).grid(row=idx, column=1, padx=12, pady=6)
+            HelpIcon(dialog, label, (
+                "Beschreibe kurz, was zu tun ist, zum Beispiel »Unterlagen ans Finanzamt senden«.",
+                "Trag das geprüfte Fälligkeitsdatum ein, zum Beispiel 15.01.2026.",
+                "Notiere bei Bedarf, aus welchem Schreiben der Termin kommt.",
+            )[idx]).grid(row=idx, column=2, sticky="w", padx=(0, 10))
             fields[key] = var
         def save() -> None:
             try:

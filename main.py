@@ -69,6 +69,7 @@ def connect() -> sqlite3.Connection:
         ("classification_confidence", "TEXT NOT NULL DEFAULT 'Niedrig'"),
         ("classification_reason", "TEXT NOT NULL DEFAULT ''"),
         ("display_title", "TEXT NOT NULL DEFAULT ''"),
+        ("trashed_at", "TEXT"),
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
@@ -480,10 +481,10 @@ class App(TkinterDnD.Tk):
     def refresh_tasks(self) -> None:
         if not hasattr(self, "task_list"):
             return
-        categories = dict(self.conn.execute("SELECT category, COUNT(*) FROM documents GROUP BY category"))
+        categories = dict(self.conn.execute("SELECT category, COUNT(*) FROM documents WHERE trashed_at IS NULL GROUP BY category"))
         documents = sum(categories.values())
         transactions = self.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
-        review = self.conn.execute("SELECT COUNT(*) FROM documents WHERE classification_confidence IN ('Mittel','Niedrig') OR category='Zu prüfen'").fetchone()[0]
+        review = self.conn.execute("SELECT COUNT(*) FROM documents WHERE trashed_at IS NULL AND (classification_confidence IN ('Mittel','Niedrig') OR category='Zu prüfen')").fetchone()[0]
         deadlines = self.conn.execute("SELECT COUNT(*) FROM deadlines WHERE status='Offen'").fetchone()[0]
         groups = (
             ("Gewerbeunterlagen", ("Gewerbeanmeldung", "Gewerbeummeldung", "Gewerbeabmeldung"), "Falls vorhanden, Gewerbemeldung ergänzen und Tätigkeit sowie Beginn prüfen."),
@@ -606,13 +607,18 @@ class App(TkinterDnD.Tk):
         filters.pack(fill="x", pady=(0, 8))
         ttk.Label(filters, text="Suche:").pack(side="left")
         self.doc_search_var = tk.StringVar()
-        search = ttk.Entry(filters, textvariable=self.doc_search_var, width=36)
+        search = ttk.Entry(filters, textvariable=self.doc_search_var, width=27)
         search.pack(side="left", padx=(6, 14))
         ttk.Label(filters, text="Typ:").pack(side="left")
         self.doc_category_var = tk.StringVar(value="Alle")
-        self.doc_category_filter = ttk.Combobox(filters, textvariable=self.doc_category_var, values=("Alle",), state="readonly", width=20)
+        self.doc_category_filter = ttk.Combobox(filters, textvariable=self.doc_category_var, values=("Alle",), state="readonly", width=18)
         self.doc_category_filter.pack(side="left", padx=6)
         HelpIcon(filters, "Kategorie filtern", "Wähle einen Dokumenttyp, um nur passende Unterlagen anzuzeigen. Bei »Alle« bleibt das gesamte Archiv sichtbar.").pack(side="left")
+        self.trash_button = ttk.Button(filters, text="Papierkorb", command=self.open_trash)
+        self.trash_button.pack(side="right")
+        self.trash_selection = ttk.Button(filters, text="In den Papierkorb", command=self.trash_documents)
+        self.trash_selection.pack(side="right", padx=(8, 7))
+        self.trash_selection.state(["disabled"])
         self.doc_search_var.trace_add("write", lambda *_: self.refresh_documents())
         self.doc_category_filter.bind("<<ComboboxSelected>>", lambda *_: self.refresh_documents())
 
@@ -648,6 +654,7 @@ class App(TkinterDnD.Tk):
         self.doc_text.pack(fill="both", expand=True)
         self.doc_tree.bind("<<TreeviewSelect>>", self.show_document)
         self.doc_tree.bind("<Double-1>", lambda _event: self.open_document())
+        self.doc_tree.bind("<Delete>", lambda _event: self.trash_documents())
 
     def _build_deadlines(self) -> None:
         bar = ttk.Frame(self.dates)
@@ -674,8 +681,8 @@ class App(TkinterDnD.Tk):
         self.refresh_tasks()
         for child in self.dashboard_cards.winfo_children():
             child.destroy()
-        document_count = self.conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-        review_count = self.conn.execute("SELECT COUNT(*) FROM documents WHERE classification_confidence IN ('Niedrig','Mittel') OR category='Zu prüfen'").fetchone()[0]
+        document_count = self.conn.execute("SELECT COUNT(*) FROM documents WHERE trashed_at IS NULL").fetchone()[0]
+        review_count = self.conn.execute("SELECT COUNT(*) FROM documents WHERE trashed_at IS NULL AND (classification_confidence IN ('Niedrig','Mittel') OR category='Zu prüfen')").fetchone()[0]
         open_deadlines = self.conn.execute("SELECT COUNT(*) FROM deadlines WHERE status='Offen'").fetchone()[0]
         overdue = self.conn.execute("SELECT COUNT(*) FROM deadlines WHERE status='Offen' AND due_date<?", (date.today().isoformat(),)).fetchone()[0]
         income, expense = self.conn.execute("SELECT COALESCE(SUM(CASE WHEN amount_cents>0 THEN amount_cents ELSE 0 END),0), COALESCE(SUM(CASE WHEN amount_cents<0 THEN -amount_cents ELSE 0 END),0) FROM transactions").fetchone()
@@ -946,7 +953,8 @@ class App(TkinterDnD.Tk):
         self.refresh_documents()
         self.drop_hint.configure(text="Dateien hierher ziehen und ablegen: PDF, CSV, Bilder, Tabellen, Schreiben und mehr")
         self.doc_status.configure(text=f"{imported} neu importiert | {duplicates} Dubletten übersprungen | {errors} Fehler")
-        messagebox.showinfo("Ordnerimport abgeschlossen", f"Neu importiert: {imported}\nBereits vorhanden: {duplicates}\nFehler: {errors}\n\nDie Dateien liegen lokal im Benutzerprofil.")
+        note = "\n\nBereits vorhandene Dateien können auch im Papierkorb liegen." if duplicates else ""
+        messagebox.showinfo("Ordnerimport abgeschlossen", f"Neu importiert: {imported}\nBereits vorhanden: {duplicates}\nFehler: {errors}{note}")
 
     def import_document(self) -> None:
         file = filedialog.askopenfilename(title="Dateien auswählen", filetypes=(("Unterlagen", "*.pdf *.txt *.csv *.xlsx *.docx *.eml *.png *.jpg *.jpeg"), ("Alle Dateien", "*.*")))
@@ -955,8 +963,10 @@ class App(TkinterDnD.Tk):
         source = Path(file)
         try:
             digest = sha256_file(source)
-            if self.conn.execute("SELECT 1 FROM documents WHERE sha256=? LIMIT 1", (digest,)).fetchone():
-                messagebox.showinfo("Bereits importiert", "Diese Datei befindet sich bereits im Steuerhelfer.")
+            existing = self.conn.execute("SELECT trashed_at FROM documents WHERE sha256=? ORDER BY trashed_at IS NOT NULL LIMIT 1", (digest,)).fetchone()
+            if existing:
+                message = "Diese Datei liegt im Papierkorb. Du kannst sie dort wiederherstellen." if existing[0] else "Diese Datei befindet sich bereits im Steuerhelfer."
+                messagebox.showinfo("Bereits importiert", message)
                 return
             DOCS.mkdir(parents=True, exist_ok=True)
             dest = DOCS / source.name
@@ -975,8 +985,8 @@ class App(TkinterDnD.Tk):
     def refresh_documents(self) -> None:
         if not hasattr(self, "doc_tree"):
             return
-        rows = self.conn.execute("SELECT id,filename,imported_at,extracted_text,relative_path,category,file_type,classification_confidence,display_title FROM documents ORDER BY category,relative_path COLLATE NOCASE").fetchall()
-        categories = [row[0] for row in self.conn.execute("SELECT DISTINCT category FROM documents ORDER BY category")]
+        rows = self.conn.execute("SELECT id,filename,imported_at,extracted_text,relative_path,category,file_type,classification_confidence,display_title FROM documents WHERE trashed_at IS NULL ORDER BY category,relative_path COLLATE NOCASE").fetchall()
+        categories = [row[0] for row in self.conn.execute("SELECT DISTINCT category FROM documents WHERE trashed_at IS NULL ORDER BY category")]
         values = ["Alle", *categories]
         self.doc_category_filter.configure(values=values)
         self.doc_reclassify.configure(values=sorted(set(categories) | BASE_CATEGORIES | DOCUMENT_TITLES.keys()))
@@ -1000,11 +1010,92 @@ class App(TkinterDnD.Tk):
             self.doc_tree.insert("", "end", iid=str(doc_id), values=(title, filename, file_type or "-", folder, imported_at[:10], confidence), tags=tags)
             visible += 1
         self.doc_status.configure(text=f"{visible} angezeigt | {len(rows)} Dateien insgesamt")
+        trash_count = self.conn.execute("SELECT COUNT(*) FROM documents WHERE trashed_at IS NOT NULL").fetchone()[0]
+        self.trash_button.configure(text=f"Papierkorb ({trash_count})")
+        self.show_document()
         self.refresh_dashboard()
+
+    def trash_documents(self) -> None:
+        selected = self.doc_tree.selection()
+        if not selected:
+            return
+        moved_at = datetime.now().isoformat(timespec="seconds")
+        try:
+            with self.conn:
+                self.conn.executemany("UPDATE documents SET trashed_at=? WHERE id=? AND trashed_at IS NULL",
+                                      ((moved_at, int(doc_id)) for doc_id in selected))
+        except sqlite3.Error as exc:
+            messagebox.showerror("Papierkorb", f"Verschieben fehlgeschlagen: {exc}", parent=self)
+            return
+        self.refresh_documents()
+        self.doc_status.configure(text=f"{len(selected)} {'Dokument' if len(selected) == 1 else 'Dokumente'} in den Papierkorb verschoben.")
+
+    def open_trash(self) -> None:
+        dialog = tk.Toplevel(self)
+        dialog.title("Papierkorb · Steuerhelfer")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.geometry("725x390")
+        dialog.minsize(525, 285)
+        panel = ttk.Frame(dialog, padding=16)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Papierkorb", font=("Segoe UI Semibold", 18)).pack(anchor="w")
+        ttk.Label(panel, text="Hier kannst du entfernte Dokumente wieder ins Archiv holen.", style="Muted.TLabel").pack(anchor="w", pady=(3, 10))
+        table = ttk.Frame(panel)
+        table.pack(fill="both", expand=True)
+        tree = ttk.Treeview(table, columns=("title", "filename", "date"), show="headings", selectmode="extended")
+        for key, title, width in (("title", "Dokumenttitel", 215), ("filename", "Originaldatei", 265), ("date", "Verschoben am", 150)):
+            tree.heading(key, text=title)
+            tree.column(key, width=width)
+        bar = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        status = ttk.Label(panel, style="Muted.TLabel")
+        status.pack(anchor="w", pady=(8, 4))
+
+        def update_list():
+            tree.delete(*tree.get_children())
+            rows = self.conn.execute("""SELECT id, filename, display_title, category, trashed_at
+                FROM documents WHERE trashed_at IS NOT NULL ORDER BY trashed_at DESC, id DESC""").fetchall()
+            for doc_id, filename, title, category, trashed_at in rows:
+                timestamp = datetime.fromisoformat(trashed_at).strftime("%d.%m.%Y %H:%M")
+                tree.insert("", "end", iid=str(doc_id), values=(title or document_display_name(filename, category), filename, timestamp))
+            if rows:
+                status.configure(text=f"{len(rows)} {'Dokument' if len(rows) == 1 else 'Dokumente'} im Papierkorb")
+            else:
+                status.configure(text="Der Papierkorb ist leer.")
+            restore_button.state(["disabled"])
+
+        def restore():
+            selected = tree.selection()
+            if not selected:
+                return
+            try:
+                with self.conn:
+                    self.conn.executemany("UPDATE documents SET trashed_at=NULL WHERE id=? AND trashed_at IS NOT NULL",
+                                          ((int(doc_id),) for doc_id in selected))
+            except sqlite3.Error as exc:
+                messagebox.showerror("Papierkorb", f"Wiederherstellen fehlgeschlagen: {exc}", parent=dialog)
+                return
+            self.refresh_documents()
+            update_list()
+            status.configure(text=f"{len(selected)} {'Dokument' if len(selected) == 1 else 'Dokumente'} wiederhergestellt.")
+
+        controls = ttk.Frame(panel)
+        controls.pack(fill="x")
+        restore_button = ttk.Button(controls, text="Wiederherstellen", style="Primary.TButton", command=restore)
+        restore_button.pack(side="left")
+        ttk.Button(controls, text="Schließen", command=dialog.destroy).pack(side="right")
+        tree.bind("<<TreeviewSelect>>", lambda _event: restore_button.state(["!disabled"] if tree.selection() else ["disabled"]))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        update_list()
 
     def show_document(self, _event=None) -> None:
         selected = self.doc_tree.selection()
+        self.trash_selection.state(["!disabled"] if selected else ["disabled"])
         if not selected:
+            self.doc_text.delete("1.0", "end")
             return
         row = self.conn.execute("SELECT filename,stored_path,relative_path,category,extracted_text,file_type,classification_confidence,classification_reason,display_title FROM documents WHERE id=?", (int(selected[0]),)).fetchone()
         if not row:

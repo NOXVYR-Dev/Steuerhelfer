@@ -62,7 +62,7 @@ class YearWorkflow(ttk.Frame):
     def refresh(self):
         year = self.guide.active_year
         self.year.set(year)
-        total = self.conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        total = self.conn.execute("SELECT COUNT(*) FROM documents WHERE trashed_at IS NULL").fetchone()[0]
         transactions = self.conn.execute("SELECT COUNT(*) FROM transactions WHERE tx_date>=? AND tx_date<?",
                                          (year + "-01-01", str(int(year) + 1) + "-01-01")).fetchone()[0]
         open_checks = len(self.guide.review_coach.pending(year, self.guide.checks()))

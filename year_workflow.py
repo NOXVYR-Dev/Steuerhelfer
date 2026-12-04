@@ -5,7 +5,7 @@ import webbrowser
 from tkinter import ttk
 from number_check import open_number_check
 
-from tax_guide import YEARS
+from tax_guide import YEARS, has_two_people
 from ui_theme import BG, INK, LINE, MUTED, TEAL
 
 
@@ -20,7 +20,8 @@ class YearWorkflow(ttk.Frame):
         self.conn.commit()
         top = ttk.Frame(self)
         top.pack(fill="x")
-        ttk.Label(top, text="Euer Steuerjahr", font=("Segoe UI Semibold", 21)).pack(side="left")
+        self.heading = ttk.Label(top, font=("Segoe UI Semibold", 21))
+        self.heading.pack(side="left")
         self.year = tk.StringVar(value=guide.active_year)
         picker = ttk.Combobox(top, state="readonly", values=YEARS, textvariable=self.year, width=8)
         picker.pack(side="right")
@@ -68,6 +69,7 @@ class YearWorkflow(ttk.Frame):
     def refresh(self):
         year = self.guide.active_year
         self.year.set(year)
+        self.heading.configure(text="Euer Steuerjahr" if has_two_people(self.guide.answers) else "Dein Steuerjahr")
         total = self.conn.execute("SELECT COUNT(*) FROM documents WHERE trashed_at IS NULL").fetchone()[0]
         transactions = self.conn.execute("SELECT COUNT(*) FROM transactions WHERE tx_date>=? AND tx_date<?",
                                          (year + "-01-01", str(int(year) + 1) + "-01-01")).fetchone()[0]

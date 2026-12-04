@@ -80,6 +80,10 @@ def owner_labels(answers):
     return {"Person A": a, "Person B": b}
 
 
+def has_two_people(answers):
+    return all(answers.get(key, "").strip() for key in ("first_name", "second_name"))
+
+
 def restore_choices(answers):
     if answers.get("method") == "E\ufffdR":
         answers["method"] = "EÜR"
@@ -429,7 +433,8 @@ class TaxGuide(ttk.Frame):
             caption.configure(fg=TEAL if index == self.step else INK if index < self.step else MUTED)
             line.configure(bg=TEAL if index == self.step else "#9dccbf" if index < self.step else LINE)
         self.illustration.transition()
-        ttk.Label(self.body, text=title, font=("Segoe UI Semibold", 17)).pack(anchor="w")
+        heading = ttk.Label(self.body, text=title, font=("Segoe UI Semibold", 17))
+        heading.pack(anchor="w")
         if note:
             hint = ttk.Label(self.body, text=note, style="Muted.TLabel", wraplength=max(180, self.form_canvas.winfo_width() - 12), justify="left")
             hint.pack(anchor="w", pady=(4, 6))
@@ -444,6 +449,18 @@ class TaxGuide(ttk.Frame):
                 value = tk.StringVar(value=self.answers.get(key, ""))
                 self.inputs[key] = value
                 self.field_row(group, key, value, width=17)
+
+            def personalize_heading(*_args):
+                current = {key: value.get() for key, value in self.inputs.items()}
+                two_people = has_two_people(current)
+                heading.configure(text=title if two_people else "Deine Ausgangslage")
+                hint.configure(text=note if two_people else "Trag zuerst deinen Namen ein und beantworte die Fragen für das gewählte Steuerjahr. Die Angaben werden auf diesem PC gespeichert.")
+
+            for key in ("first_name", "second_name"):
+                self.inputs[key].trace_add("write", personalize_heading)
+            personalize_heading()
+        elif self.step == len(STEPS) - 1 and not has_two_people(self.answers):
+            heading.configure(text="Dein Plan für ELSTER")
         for key, label, options in fields:
             field_label = ttk.Label(self.body, text=label, wraplength=max(180, self.form_canvas.winfo_width() - 12), justify="left")
             field_label.pack(anchor="w", pady=(6, 2))

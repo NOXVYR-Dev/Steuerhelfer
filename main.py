@@ -30,6 +30,7 @@ DB = DATA / "steuerhelfer.sqlite3"
 
 from updater import CURRENT_VERSION, download_and_install, get_update
 from bookings_report import open_bookings_report
+from etsy_vat import FEE_INVOICE, RC_WORDING, REVIEW_STATES, fee_invoice_kind, open_review
 from field_help import HelpIcon
 from law_monitor import LawMonitor
 from tax_guide import TaxGuide
@@ -78,6 +79,10 @@ def connect() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS app_preferences (
             name TEXT PRIMARY KEY, value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS etsy_fee_reviews (
+            document_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+            status INTEGER NOT NULL, supplier TEXT NOT NULL, amount_cents INTEGER
+        );
     """)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(documents)")}
     for name, definition in (
@@ -106,8 +111,17 @@ def connect() -> sqlite3.Connection:
             damaged = re.sub(r"[^\x00-\x7f]", "\ufffd", category)
             if damaged != category:
                 conn.execute("UPDATE documents SET category=? WHERE category=?", (category, damaged))
-    if schema_version < 4:
-        conn.execute("PRAGMA user_version=4")
+    if schema_version < 5:
+        if not upgrade_names:
+            etsy_candidates = conn.execute("""SELECT id, filename, extracted_text FROM documents
+                WHERE classification_confidence!='Manuell' AND file_type!='CSV'
+                AND (filename LIKE '%etsy%' OR extracted_text LIKE '%etsy%')""").fetchall()
+            for doc_id, filename, extracted in etsy_candidates:
+                category, confidence, reason = classify_document(Path(filename), extracted)
+                if category == FEE_INVOICE:
+                    conn.execute("""UPDATE documents SET category=?, classification_confidence=?,
+                        classification_reason=? WHERE id=?""", (category, confidence, reason, doc_id))
+        conn.execute("PRAGMA user_version=5")
     conn.commit()
     return conn
 
@@ -335,6 +349,7 @@ DOCUMENT_TITLES = {
 }
 
 BASE_CATEGORIES = {
+    FEE_INVOICE,
     "Zu prüfen", "Finanzamt / Bescheid", "Bank / Kontoauszug", "Plattformabrechnung",
     "Buchhaltung / BWA", "Rechnung / Beleg", "Vertrag / Versicherung", "Sonstiges", "Buchungstabelle", "Twitch-Analyse",
 }
@@ -413,6 +428,10 @@ def classify_document(path: Path, text: str) -> tuple[str, str, str]:
         from_headers = csv_document_kind(text, filename)
         if from_headers:
             return from_headers
+    else:
+        etsy_invoice = fee_invoice_kind(filename, content)
+        if etsy_invoice:
+            return etsy_invoice
     header = content[:3500]
     matches = [
         title for title, pattern in DOCUMENT_TITLES.items()
@@ -473,6 +492,10 @@ def document_next_step(category: str) -> str:
         return "Zeitraum auf Lücken prüfen. Für die Buchungsliste bei Bedarf den CSV-Export des Kontos im Reiter Buchungen laden."
     if category == "Twitch-Analyse":
         return "Für den Auszahlungsabgleich im Twitch-Creator-Dashboard den Auszahlungsverlauf öffnen und den tatsächlichen Zahlungseingang auf dem Konto prüfen."
+    if category == FEE_INVOICE:
+        return "Im Original Rechnungsteller, Sitz, Leistungsmonat und Umsatzsteuerausweis prüfen. Das Ergebnis über „Etsy-Gebühren prüfen“ am Beleg speichern."
+    if category == "Etsy-Abrechnung":
+        return "Verkäufe, Gebühren, Erstattungen und Auszahlungen mit dem Konto abgleichen. Für Reverse Charge die monatliche Gebührenrechnung als PDF aus dem Etsy-Zahlkonto laden."
     if category.endswith("-Abrechnung") or category == "Plattformabrechnung":
         return "Verkäufe, Gebühren, Erstattungen und Auszahlungen mit dem Konto abgleichen. Eine Auszahlung kann mehrere Vorgänge zusammenfassen."
     if category in {"Rechnung", "Rechnung / Beleg", "Kassenbeleg", "Gutschrift"}:
@@ -802,6 +825,7 @@ class App(TkinterDnD.Tk):
         ttk.Button(preview_bar, text="Titel ändern", command=self.rename_document).pack(side="left")
         self.archive_csv_button = ttk.Button(preview_bar, text="CSV in Buchungen übernehmen", command=self.import_archived_csv, state="disabled")
         self.archive_csv_button.pack(side="left", padx=6)
+        self.etsy_fee_button = ttk.Button(preview_bar, text="Etsy-Gebühren prüfen", command=self.review_etsy_fee)
         ttk.Button(preview_bar, text="Originaldatei öffnen", command=self.open_document).pack(side="right")
         self.doc_text = tk.Text(self.letters, height=8, wrap="word", font=("Segoe UI", 11), relief="solid", borderwidth=1,
                                 bg=PAPER, fg=INK, insertbackground=INK)
@@ -1231,7 +1255,10 @@ class App(TkinterDnD.Tk):
     def refresh_documents(self) -> None:
         if not hasattr(self, "doc_tree"):
             return
-        rows = self.conn.execute("SELECT id,filename,imported_at,extracted_text,relative_path,category,file_type,classification_confidence,display_title FROM documents WHERE trashed_at IS NULL ORDER BY category,relative_path COLLATE NOCASE").fetchall()
+        rows = self.conn.execute("""SELECT d.id,d.filename,d.imported_at,d.extracted_text,d.relative_path,
+            d.category,d.file_type,d.classification_confidence,d.display_title,COALESCE(r.status, 0)
+            FROM documents d LEFT JOIN etsy_fee_reviews r ON d.id=r.document_id
+            WHERE d.trashed_at IS NULL ORDER BY d.category,d.relative_path COLLATE NOCASE""").fetchall()
         categories = [row[0] for row in self.conn.execute("SELECT DISTINCT category FROM documents WHERE trashed_at IS NULL ORDER BY category")]
         values = ["Alle", *categories]
         self.doc_category_filter.configure(values=values)
@@ -1243,7 +1270,7 @@ class App(TkinterDnD.Tk):
         self.doc_tree.delete(*self.doc_tree.get_children())
         visible = 0
         for row in rows:
-            doc_id, filename, imported_at, extracted, relative, category, file_type, confidence, custom_title = row
+            doc_id, filename, imported_at, extracted, relative, category, file_type, confidence, custom_title, etsy_status = row
             title = custom_title or document_display_name(filename, category)
             if category_filter != "Alle" and category != category_filter:
                 continue
@@ -1252,7 +1279,10 @@ class App(TkinterDnD.Tk):
             folder = str(Path(relative).parent)
             if folder == ".":
                 folder = "-"
-            tags = ("review",) if confidence in {"Niedrig", "Mittel"} or category == "Zu prüfen" else ()
+            etsy_check_open = category == FEE_INVOICE and file_type != "CSV" and etsy_status in (0, 1)
+            if etsy_check_open:
+                title += " · § 13b prüfen"
+            tags = ("review",) if etsy_check_open or confidence in {"Niedrig", "Mittel"} or category == "Zu prüfen" else ()
             self.doc_tree.insert("", "end", iid=str(doc_id), values=(title, filename, file_type or "-", folder, imported_at[:10], confidence), tags=tags)
             visible += 1
         self.doc_status.configure(text=f"{visible} angezeigt | {len(rows)} Dateien insgesamt")
@@ -1341,6 +1371,7 @@ class App(TkinterDnD.Tk):
         selected = self.doc_tree.selection()
         self.trash_selection.state(["!disabled"] if selected else ["disabled"])
         self.archive_csv_button.state(["disabled"])
+        self.etsy_fee_button.pack_forget()
         if not selected:
             self.doc_text.delete("1.0", "end")
             return
@@ -1355,6 +1386,21 @@ class App(TkinterDnD.Tk):
         title = custom_title or document_display_name(filename, category)
         details = f"Titel: {title}\nOriginaldatei: {filename}\nFormat: {file_type}\nKategorie: {category} ({confidence})\nGrund: {reason}\nOrdner: {relative}\nPfad: {stored_path}"
         details += "\n\nNächster Schritt: " + document_next_step(category)
+        if category == FEE_INVOICE and file_type != "CSV":
+            if len(selected) == 1:
+                self.etsy_fee_button.pack(side="left", padx=6)
+            review = self.conn.execute(
+                "SELECT status, supplier, amount_cents FROM etsy_fee_reviews WHERE document_id=?", (int(selected[0]),)
+            ).fetchone()
+            details += "\n\nReverse Charge: " + REVIEW_STATES[review[0] if review else 0]
+            if re.search(RC_WORDING, plain(extracted)):
+                details += "\nHinweis zur Steuerschuldnerschaft im Text erkannt. Bitte im Original prüfen."
+            if review and review[1]:
+                details += f"\nRechnungsteller und Sitz: {review[1]}"
+            if review and review[2] is not None:
+                amount = review[2]
+                details += f"\nGeprüfte Nettogebühren: {display_money(amount)}"
+                details += f"\nRechnerische Umsatzsteuer (19 %): {display_money((amount * 19 + 50) // 100)}"
         deadline_lines = possible_deadline_lines(extracted)
         if deadline_lines:
             details += "\n\nMögliche Friststellen (im Original prüfen):\n" + "\n".join(deadline_lines)
@@ -1363,6 +1409,16 @@ class App(TkinterDnD.Tk):
         preview = extracted[:16000] if extracted else "Für diesen Dateityp ist keine Textvorschau verfügbar. Die Originaldatei wurde lokal abgelegt."
         self.doc_text.delete("1.0", "end")
         self.doc_text.insert("1.0", details + "\n\n--- Vorschau ---\n" + preview)
+
+    def review_etsy_fee(self) -> None:
+        selected = self.doc_tree.selection()
+        if len(selected) != 1:
+            return
+        doc_id = int(selected[0])
+        row = self.conn.execute("""SELECT filename FROM documents
+            WHERE id=? AND category=? AND file_type!='CSV' AND trashed_at IS NULL""", (doc_id, FEE_INVOICE)).fetchone()
+        if row:
+            open_review(self, doc_id, row[0], parse_amount, display_money)
 
     def rename_document(self) -> None:
         selected = self.doc_tree.selection()

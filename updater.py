@@ -49,7 +49,7 @@ def get_update() -> dict | None:
     if not latest or _version_tuple(latest) <= _version_tuple(CURRENT_VERSION):
         return None
     for asset in release.get("assets", []):
-        if asset.get("name") == asset_name:
+        if asset.get("name") == asset_name and asset.get("state") == "uploaded":
             return {"version": latest, "download_url": asset["browser_download_url"], "name": asset_name}
     raise RuntimeError(f"Release {latest} exists but has no {asset_name} installer asset.")
 
@@ -86,4 +86,3 @@ if ($setup.ExitCode -eq 0 -and (Test-Path -LiteralPath $app)) {{ Start-Process -
     subprocess.Popen([powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(handoff)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
     app_window.after(1200, app_window.destroy)
     return installer
-

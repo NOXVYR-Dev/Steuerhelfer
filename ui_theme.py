@@ -70,6 +70,10 @@ def configure_theme(style, dark=False):
     style.configure("Primary.TButton", font=("Segoe UI Semibold", 11), background=primary, foreground="#ffffff", bordercolor=primary, lightcolor=primary, darkcolor=primary)
     style.map("Primary.TButton", background=[("disabled", line), ("pressed", "#004e48"), ("active", "#005a53")],
               foreground=[("disabled", muted), ("!disabled", "#ffffff")])
+    ready = "#176b3e"
+    style.configure("UpdateAvailable.TButton", font=("Segoe UI Semibold", 11), background=ready, foreground="#ffffff", bordercolor="#51b77d", lightcolor=ready, darkcolor=ready, padding=(12, 7))
+    style.map("UpdateAvailable.TButton", background=[("disabled", line), ("pressed", "#0c4c28"), ("active", "#145c36")],
+              foreground=[("disabled", muted), ("!disabled", "#ffffff")])
     style.configure("TCombobox", padding=(8, 5), bordercolor=line, background=paper, fieldbackground=paper, foreground=ink, arrowcolor=ink, arrowsize=13, insertcolor=ink)
     style.map("TCombobox", fieldbackground=[("readonly", paper)], selectbackground=[("readonly", paper)],
               selectforeground=[("readonly", ink)])

@@ -29,6 +29,7 @@ DB = DATA / "steuerhelfer.sqlite3"
 
 from updater import CURRENT_VERSION, download_and_install, get_update
 from field_help import HelpIcon
+from law_monitor import LawMonitor
 from tax_guide import TaxGuide
 from tax_calendar import TaxCalendar
 from ui_theme import BG, INK, NAVY, PAPER, configure_theme, current_color, recolor
@@ -397,6 +398,8 @@ class App(TkinterDnD.Tk):
         self.geometry("1120x735")
         self.minsize(890, 640)
         self.conn = connect()
+        self.pending_update = None
+        self.update_busy = False
         preference = self.conn.execute("SELECT value FROM app_preferences WHERE name='appearance'").fetchone()
         self.dark_mode = preference is None or preference[0] == "dark"
         APP_HOME.mkdir(parents=True, exist_ok=True)
@@ -410,7 +413,7 @@ class App(TkinterDnD.Tk):
         self.apply_appearance()
         self.register_drag_targets(self)
         self.refresh_all()
-        self.after(2500, lambda: self.check_for_updates(manual=False))
+        self.after(2500, self.poll_updates)
 
     def _build(self) -> None:
         header = tk.Frame(self, background=NAVY, padx=22, pady=12)
@@ -424,13 +427,16 @@ class App(TkinterDnD.Tk):
         brand.pack(side="left")
         tk.Label(brand, text="Steuerhelfer", font=("Segoe UI Semibold", 21), bg=NAVY, fg="#f5faff").pack(anchor="w")
         tk.Label(brand, text="Unterlagen, Buchungen und Steuertermine", font=("Segoe UI", 11), bg=NAVY, fg="#c1d1e4").pack(anchor="w")
-        self.update_button = ttk.Button(header, text="Nach Updates suchen", command=lambda: self.check_for_updates(manual=True))
-        self.update_button.pack(side="right", padx=2)
-        appearance = tk.Frame(header, background=NAVY)
-        appearance.pack(side="right", padx=14)
-        tk.Label(appearance, text=f"Version {CURRENT_VERSION}", bg=NAVY, fg="#c1d1e4", font=("Segoe UI", 10)).pack(anchor="e", pady=(0, 3))
-        self.appearance_button = ttk.Button(appearance, command=self.toggle_appearance)
-        self.appearance_button.pack(anchor="e")
+        controls = tk.Frame(header, background=NAVY)
+        controls.pack(side="right")
+        tk.Label(controls, text=f"Version {CURRENT_VERSION}", bg=NAVY, fg="#c1d1e4", font=("Segoe UI", 10)).grid(
+            row=0, column=0, columnspan=2, sticky="e", pady=(0, 3))
+        self.appearance_button = ttk.Button(controls, command=self.toggle_appearance)
+        self.appearance_button.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+        self.update_button = ttk.Button(controls, text="Nach Updates suchen", command=self.update_clicked)
+        self.update_button.grid(row=1, column=1, sticky="nsew")
+        self.law_monitor = LawMonitor(self, self.conn)
+        self.law_monitor.pack(fill="x")
         self.tabs = ttk.Notebook(self)
         self.tabs.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.overview = ttk.Frame(self.tabs, padding=18)
@@ -466,6 +472,7 @@ class App(TkinterDnD.Tk):
         recolor(self, self.dark_mode)
         self.appearance_button.configure(text="Dunkelmodus: An" if self.dark_mode else "Dunkelmodus: Aus")
         self.doc_tree.tag_configure("review", background=current_color(self, "#fff0d6"), foreground=current_color(self, INK))
+        self.law_monitor.refresh_badge()
 
     def toggle_appearance(self):
         dark = not self.dark_mode
@@ -796,8 +803,31 @@ class App(TkinterDnD.Tk):
         cents = int((Decimal(str(value)) * 100).quantize(Decimal("1")))
         return display_money(cents)
 
+    def poll_updates(self) -> None:
+        self.check_for_updates(manual=False)
+        self.after(30 * 60 * 1000, self.poll_updates)
+
+    def update_clicked(self) -> None:
+        if self.pending_update:
+            self.offer_update(self.pending_update)
+        else:
+            self.check_for_updates(manual=True)
+
+    def paint_update_button(self) -> None:
+        if self.pending_update:
+            text = f"Update {self.pending_update['version']} verfügbar"
+            style = "UpdateAvailable.TButton"
+        else:
+            text, style = "Nach Updates suchen", "TButton"
+        self.update_button.configure(state="normal", text=text, style=style)
+
     def check_for_updates(self, manual: bool = True) -> None:
-        self.update_button.configure(state="disabled", text="Suche Updates...")
+        if self.update_busy:
+            return
+        self.update_busy = True
+        if manual or self.pending_update is None:
+            self.update_button.configure(state="disabled", text="Suche Updates …")
+
         def worker() -> None:
             try:
                 result = get_update()
@@ -808,7 +838,10 @@ class App(TkinterDnD.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _finish_update_check(self, update: dict | None, error: str | None, manual: bool) -> None:
-        self.update_button.configure(state="normal", text="Nach Updates suchen")
+        self.update_busy = False
+        if not error:
+            self.pending_update = update
+        self.paint_update_button()
         if error:
             if manual:
                 messagebox.showerror("Updateprüfung", f"Die Updates konnten nicht abgerufen werden.\n\n{error}")
@@ -817,18 +850,26 @@ class App(TkinterDnD.Tk):
             if manual:
                 messagebox.showinfo("Updateprüfung", f"Du verwendest Version {CURRENT_VERSION}. Es ist kein neueres Update verfügbar.")
             return
-        if not messagebox.askyesno("Update verfügbar", f"Version {update['version']} ist verfügbar. Jetzt herunterladen und installieren?"):
+        if manual:
+            self.offer_update(update)
+
+    def offer_update(self, update: dict) -> None:
+        if self.update_busy:
             return
-        self.update_button.configure(state="disabled", text="Update wird geladen...")
+        if not messagebox.askyesno("Update verfügbar", f"Version {update['version']} ist verfügbar. Jetzt herunterladen und installieren?", parent=self):
+            return
+        self.update_busy = True
+        self.update_button.configure(state="disabled", text="Update wird geladen …")
         def install_worker() -> None:
             try:
                 download_and_install(update["download_url"], self)
             except Exception as exc:
-                self.after(0, lambda: self._show_update_error(str(exc)))
+                self.after(0, self._show_update_error, str(exc))
         threading.Thread(target=install_worker, daemon=True).start()
 
     def _show_update_error(self, error: str) -> None:
-        self.update_button.configure(state="normal", text="Nach Updates suchen")
+        self.update_busy = False
+        self.paint_update_button()
         messagebox.showerror("Update fehlgeschlagen", error)
 
     def import_csv(self) -> None:

@@ -30,5 +30,5 @@ Name: "{autoprograms}\Steuerhelfer"; Filename: "{app}\Steuerhelfer.exe"
 Name: "{autodesktop}\Steuerhelfer"; Filename: "{app}\Steuerhelfer.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Steuerhelfer.exe"; Description: "Start Steuerhelfer"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\Steuerhelfer.exe"; Flags: nowait skipifnotsilent
 

@@ -28,6 +28,7 @@ DOCS = DATA / "documents"
 DB = DATA / "steuerhelfer.sqlite3"
 
 from updater import CURRENT_VERSION, download_and_install, get_update
+from tax_guide import TaxGuide
 
 
 def connect() -> sqlite3.Connection:
@@ -420,6 +421,8 @@ class App(TkinterDnD.Tk):
         self.letters = ttk.Frame(self.tabs, padding=14)
         self.dates = ttk.Frame(self.tabs, padding=14)
         self.tasks = ttk.Frame(self.tabs, padding=14)
+        self.guide = TaxGuide(self.tabs, self.conn)
+        self.tabs.add(self.guide, text="Steuerassistent")
         self.tabs.add(self.overview, text="Ueberblick")
         self.tabs.add(self.bookings, text="Buchungen")
         self.tabs.add(self.letters, text="Schreiben")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -155,15 +156,21 @@ def ocr_image(image) -> str:
         return ""
 
 
+def decode_text(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
 def extract_document_text(path: Path) -> str:
     ext = path.suffix.lower()
     try:
         if ext in {".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".rtf"}:
-            try:
-                content = path.read_text(encoding="utf-8-sig")
-            except UnicodeDecodeError:
-                content = path.read_text(encoding="cp1252", errors="replace")
-            return content[:30000]
+            with path.open("rb") as stream:
+                return decode_text(stream.read(128 * 1024))[:30000]
         if ext == ".pdf":
             from pypdf import PdfReader
             reader = PdfReader(str(path))
@@ -344,6 +351,30 @@ def document_display_name(filename: str, category: str) -> str:
     return category.replace(" / ", " - ")
 
 
+def document_next_step(category: str) -> str:
+    if category == "Zu pruefen":
+        return "Vorschau mit dem Original vergleichen und die passende Kategorie ausw�hlen."
+    if category.startswith("Gewerbe") and category.endswith(("anmeldung", "ummeldung", "abmeldung")):
+        return "T�tigkeit, Betriebsanschrift und Datum im Original kontrollieren und das Schreiben bei den Gewerbeunterlagen ablegen."
+    if category.endswith("bescheid") or category in {"Finanzamt / Bescheid", "Fragebogen zur steuerlichen Erfassung", "Mahnung"}:
+        return "Im Original pr�fen, ob eine Antwort, Zahlung oder ein Nachweis verlangt wird. Best�tigte Termine unter Fristen eintragen."
+    if category in {"Kontoauszug", "Bank / Kontoauszug"}:
+        return "Zeitraum auf L�cken pr�fen. F�r die Buchungsliste bei Bedarf den CSV-Export des Kontos im Reiter Buchungen laden."
+    if category.endswith("-Abrechnung") or category == "Plattformabrechnung":
+        return "Verk�ufe, Geb�hren, Erstattungen und Auszahlungen mit dem Konto abgleichen. Eine Auszahlung kann mehrere Vorg�nge zusammenfassen."
+    if category in {"Rechnung", "Rechnung / Beleg"}:
+        return "Betrag, Zahlung und gesch�ftlichen Bezug pr�fen und den passenden Kontoumsatz suchen."
+    return "Vorschau und Original vergleichen. Pr�fen, zu welchem Jahr und Vorgang das Dokument geh�rt."
+
+
+def possible_deadline_lines(text: str) -> list[str]:
+    matches = (
+        line.strip() for line in text.splitlines()
+        if re.search(r"\b(?:frist|spatestens|spaetestens|fallig|faellig|innerhalb|zahlen sie|reichen sie|bis zum)\b", plain(line))
+    )
+    return list(dict.fromkeys(line[:220] for line in matches))[:6]
+
+
 class App(TkinterDnD.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -388,14 +419,58 @@ class App(TkinterDnD.Tk):
         self.bookings = ttk.Frame(self.tabs, padding=14)
         self.letters = ttk.Frame(self.tabs, padding=14)
         self.dates = ttk.Frame(self.tabs, padding=14)
+        self.tasks = ttk.Frame(self.tabs, padding=14)
         self.tabs.add(self.overview, text="Ueberblick")
         self.tabs.add(self.bookings, text="Buchungen")
         self.tabs.add(self.letters, text="Schreiben")
         self.tabs.add(self.dates, text="Fristen")
+        self.tabs.add(self.tasks, text="N�chste Schritte")
         self._build_overview()
         self._build_bookings()
         self._build_letters()
         self._build_deadlines()
+        self._build_tasks()
+
+    def _build_tasks(self) -> None:
+        ttk.Label(self.tasks, text="Was ist als N�chstes dran?", font=("Segoe UI", 18, "bold")).pack(anchor="w")
+        ttk.Label(self.tasks, text="Bestandscheck anhand deiner Importe. Pr�fe Zeitr�ume und Vollst�ndigkeit am Original.").pack(anchor="w", pady=(5, 12))
+        frame = ttk.Frame(self.tasks)
+        frame.pack(fill="both", expand=True)
+        self.task_list = ttk.Treeview(frame, columns=("area", "status", "step"), show="headings", selectmode="none")
+        for column, heading, width in (("area", "Bereich", 185), ("status", "Im Steuerhelfer", 230), ("step", "N�chster Schritt", 570)):
+            self.task_list.heading(column, text=heading)
+            self.task_list.column(column, width=width)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=self.task_list.yview)
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=self.task_list.xview)
+        self.task_list.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        self.task_list.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+    def refresh_tasks(self) -> None:
+        if not hasattr(self, "task_list"):
+            return
+        categories = dict(self.conn.execute("SELECT category, COUNT(*) FROM documents GROUP BY category"))
+        documents = sum(categories.values())
+        transactions = self.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+        review = self.conn.execute("SELECT COUNT(*) FROM documents WHERE classification_confidence IN ('Mittel','Niedrig') OR category='Zu pruefen'").fetchone()[0]
+        deadlines = self.conn.execute("SELECT COUNT(*) FROM deadlines WHERE status='Offen'").fetchone()[0]
+        groups = (
+            ("Gewerbeunterlagen", ("Gewerbeanmeldung", "Gewerbeummeldung", "Gewerbeabmeldung"), "Falls vorhanden, Gewerbemeldung erg�nzen und T�tigkeit sowie Beginn pr�fen."),
+            ("Kontoausz�ge", ("Kontoauszug", "Bank / Kontoauszug"), "Kontoausz�ge des gew�nschten Jahres sammeln und auf L�cken pr�fen."),
+            ("Plattformen", ("Etsy-Abrechnung", "Twitch-Abrechnung", "Spreadshirt-Abrechnung", "Plattformabrechnung"), "F�r genutzte Plattformen Abrechnungen sammeln und Auszahlungen abgleichen."),
+            ("Rechnungen und Belege", ("Rechnung", "Rechnung / Beleg"), "Belege sammeln und mit den Zahlungen abgleichen."),
+            ("Finanzamt", ("Finanzamt / Bescheid", "Einkommensteuerbescheid", "Umsatzsteuerbescheid", "Gewerbesteuerbescheid", "Fragebogen zur steuerlichen Erfassung"), "Falls vorhanden, Schreiben auf verlangte Antworten und Termine pr�fen."),
+        )
+        self.task_list.delete(*self.task_list.get_children())
+        for title, kinds, step in groups:
+            count = sum(categories.get(kind, 0) for kind in kinds)
+            self.task_list.insert("", "end", values=(title, f"{count} erkannt" if count else "Noch nichts erkannt", step))
+        self.task_list.insert("", "end", values=("CSV-Buchungen", f"{transactions} Buchungen", "Bank-CSV laden und die Spalten f�r Datum, Text und Betrag pr�fen."))
+        self.task_list.insert("", "end", values=("Dokumenttypen pr�fen", f"{review} von {documents} Unterlagen", "Markierte Zeilen unter Schreiben �ffnen und die Kategorie best�tigen."))
+        self.task_list.insert("", "end", values=("Fristen", f"{deadlines} offen", "Termine erst nach Abgleich mit dem Original unter Fristen eintragen."))
 
     def register_drag_targets(self, widget) -> None:
         try:
@@ -567,6 +642,7 @@ class App(TkinterDnD.Tk):
     def refresh_dashboard(self) -> None:
         if not hasattr(self, "dashboard_cards"):
             return
+        self.refresh_tasks()
         for child in self.dashboard_cards.winfo_children():
             child.destroy()
         document_count = self.conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
@@ -696,15 +772,12 @@ class App(TkinterDnD.Tk):
             return
         try:
             raw = Path(file).read_bytes()
-            try:
-                text = raw.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = raw.decode("cp1252", errors="replace")
+            text = decode_text(raw)
             try:
                 dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t,")
             except csv.Error:
                 dialect = csv.excel
-            rows = list(csv.reader(text.splitlines(), dialect))
+            rows = list(csv.reader(io.StringIO(text, newline=""), dialect))
             rows = [r for r in rows if any(cell.strip() for cell in r)]
             if len(rows) < 2:
                 raise ValueError("Die CSV enthaelt keine Datenzeilen.")
@@ -906,6 +979,10 @@ class App(TkinterDnD.Tk):
         dates = sorted(set(re.findall(r"\b(?:0?[1-9]|[12]\d|3[01])[./](?:0?[1-9]|1[0-2])[./](?:20\d{2})\b", extracted)))
         title = custom_title or document_display_name(filename, category)
         details = f"Titel: {title}\nOriginaldatei: {filename}\nFormat: {file_type}\nKategorie: {category} ({confidence})\nGrund: {reason}\nOrdner: {relative}\nPfad: {stored_path}"
+        details += "\n\nN�chster Schritt: " + document_next_step(category)
+        deadline_lines = possible_deadline_lines(extracted)
+        if deadline_lines:
+            details += "\n\nM�gliche Friststellen (im Original pr�fen):\n" + "\n".join(deadline_lines)
         if dates:
             details += "\n\nErkannte Datumsangaben (bitte im Original pruefen): " + ", ".join(dates)
         preview = extracted[:16000] if extracted else "Fuer diesen Dateityp ist keine Textvorschau verfuegbar. Die Originaldatei wurde lokal abgelegt."
